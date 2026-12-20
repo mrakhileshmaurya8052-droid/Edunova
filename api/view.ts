@@ -1,9 +1,11 @@
 /**
  * Vercel Serverless Hidden Proxy Endpoint for Khatu Shyam Learning.
  *
- * Security model:
+ * Security & performance model:
  *  - Looks up target URLs STRICTLY by `appId` from the app's own Redis/KV store
  *    (never accepts arbitrary `?url=` parameters from callers).
+ *  - Warm in-memory caches for app map (30s) and safe DNS results (5m) cut
+ *    repeat proxy latency drastically while maintaining full SSRF protection.
  *  - Validates every target URL and redirect hop against http/https schemes and
  *    blocks loopback, private, link-local, and metadata IP ranges via DNS lookup.
  *  - Strips upstream framing/cookie headers, injects safe `<base href>`, and sets
@@ -17,7 +19,12 @@ import net from 'node:net';
 const STATE_KEY = 'edunova_cloud_state_v1';
 const MAX_REDIRECTS = 3;
 const MAX_BYTES = 4 * 1024 * 1024; // 4 MB cap (under Vercel 4.5 MB limit)
-const FETCH_TIMEOUT_MS = 12000;
+const FETCH_TIMEOUT_MS = 8000;
+const APPS_CACHE_TTL_MS = 30_000;
+const DNS_CACHE_TTL_MS = 5 * 60_000;
+
+let appsCache: {map: Map<string, string>; expiresAt: number} | null = null;
+const dnsCache = new Map<string, {safe: boolean; expiresAt: number}>();
 
 interface ReqLike {
   method?: string;
@@ -71,6 +78,12 @@ async function lookupAppUrl(
   config: {url: string; token: string},
   appId: string
 ): Promise<string | null> {
+  const now = Date.now();
+  if (appsCache && appsCache.expiresAt > now) {
+    const cached = appsCache.map.get(appId);
+    if (cached) return cached;
+  }
+
   const resp = await fetch(config.url, {
     method: 'POST',
     headers: {
@@ -84,9 +97,16 @@ async function lookupAppUrl(
   if (data.error || !data.result) return null;
   const state = safeParseState(data.result);
   const apps = Array.isArray(state?.apps) ? state.apps : [];
-  const found = apps.find((a) => a && a.id === appId);
-  if (!found || typeof found.url !== 'string') return null;
-  return found.url.trim();
+
+  const nextMap = new Map<string, string>();
+  for (const app of apps) {
+    if (app && typeof app.id === 'string' && typeof app.url === 'string') {
+      const trimmed = app.url.trim();
+      if (trimmed) nextMap.set(app.id, trimmed);
+    }
+  }
+  appsCache = {map: nextMap, expiresAt: now + APPS_CACHE_TTL_MS};
+  return nextMap.get(appId) ?? null;
 }
 
 function normalizeHttpUrl(raw: string): string | null {
@@ -169,14 +189,22 @@ async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
     return parsed;
   }
 
+  const now = Date.now();
+  const cachedDns = dnsCache.get(host);
+  if (cachedDns && cachedDns.expiresAt > now) {
+    if (!cachedDns.safe) throw new Error('Blocked private destination');
+    return parsed;
+  }
+
   const records = await dns.lookup(host, {all: true, verbatim: true});
   if (!records.length) {
     throw new Error('Host lookup failed');
   }
-  for (const rec of records) {
-    if (isBlockedIp(rec.address)) {
-      throw new Error('Blocked private destination');
-    }
+  const safe = records.every((rec) => !isBlockedIp(rec.address));
+  if (dnsCache.size > 200) dnsCache.clear();
+  dnsCache.set(host, {safe, expiresAt: now + DNS_CACHE_TTL_MS});
+  if (!safe) {
+    throw new Error('Blocked private destination');
   }
   return parsed;
 }
@@ -271,8 +299,8 @@ function getQueryParam(req: ReqLike, key: string): string {
   return '';
 }
 
-function applySecurityHeaders(res: ResLike) {
-  res.setHeader('Cache-Control', 'no-store');
+function applySecurityHeaders(res: ResLike, cacheControl = 'no-store') {
+  res.setHeader('Cache-Control', cacheControl);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Content-Security-Policy', "frame-ancestors 'self'");
@@ -346,6 +374,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
     if (isHtml) {
       const rawHtml = new TextDecoder('utf-8').decode(arrayBuf);
       const rewritten = injectBaseTag(rawHtml, finalUrl);
+      applySecurityHeaders(res, 'no-store');
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.status(response.status >= 400 ? response.status : 200).send(rewritten);
       return;
@@ -358,6 +387,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
       contentType.startsWith('audio/') ||
       contentType.startsWith('video/')
     ) {
+      applySecurityHeaders(res, 'private, max-age=60');
       res.setHeader('Content-Type', contentType);
       res
         .status(response.status >= 400 ? response.status : 200)

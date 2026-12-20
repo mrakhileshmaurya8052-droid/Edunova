@@ -3,7 +3,6 @@ import Hls from 'hls.js';
 import {
   ArrowLeft,
   CheckCircle2,
-  Loader2,
   Maximize2,
   Minimize2,
   Play,
@@ -12,25 +11,27 @@ import {
   X,
 } from 'lucide-react';
 import {GENERATED_ASSETS} from '../data/defaults';
+import {SyncMode} from '../store/useEduNovaStore';
 import {AppItem, EduNovaSettings} from '../types';
 import {resolveHiddenMedia} from '../utils/media';
 
 interface WebViewModalProps {
   app: AppItem;
   settings: EduNovaSettings;
+  syncMode: SyncMode;
   onClose: () => void;
 }
 
 export const WebViewModal: React.FC<WebViewModalProps> = ({
   app,
   settings,
+  syncMode,
   onClose,
 }) => {
   const [reloadKey, setReloadKey] = useState(0);
   const [loading, setLoading] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [videoError, setVideoError] = useState(false);
-  const [proxyMode, setProxyMode] = useState<'checking' | 'proxy' | 'direct'>('checking');
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
@@ -41,67 +42,37 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
     media.kind === 'youtube' ||
     media.kind === 'embed';
   const usesNativeVideo = media.kind === 'video' || media.kind === 'hls';
-  const shouldTryProxy = media.kind === 'page' && app.useProxy !== false;
+
+  // Instant 0ms decision using already-known syncMode — zero blocking preflight fetch!
+  const useProxy =
+    media.kind === 'page' && app.useProxy !== false && syncMode === 'cloud';
+
+  const effectiveSrc = useProxy
+    ? `/api/view?id=${encodeURIComponent(app.id)}`
+    : media.src;
+
+  // Important:
+  //  - Hidden Proxy mode: NEVER grant allow-same-origin so third-party JS gets an
+  //    opaque origin and cannot access this app's localStorage, cookies, or APIs.
+  //  - Direct Hidden mode: allows embedded sites' own cookies/storage-access after
+  //    user tap so login-based portals work smoothly without exposing the top URL bar.
+  const iframeSandbox = useProxy
+    ? 'allow-scripts allow-forms allow-popups allow-presentation allow-downloads'
+    : 'allow-scripts allow-same-origin allow-forms allow-popups allow-presentation allow-storage-access-by-user-activation allow-downloads';
 
   const brandLogo = settings.storeLogoDataUrl || GENERATED_ASSETS.logoMark;
   const popupMessage =
     settings.popupText.trim() || `${settings.appName} Official Player`;
 
-  // Check if server-side Hidden Proxy (/api/view?id=...) is active for this app
   useEffect(() => {
-    if (!shouldTryProxy) {
-      setProxyMode('direct');
-      return;
-    }
-
-    let cancelled = false;
-    setProxyMode('checking');
-    setLoading(true);
-
-    const checkUrl = `/api/view?id=${encodeURIComponent(app.id)}&check=1`;
-    fetch(checkUrl, {method: 'GET', cache: 'no-store'})
-      .then(async (resp) => {
-        if (!resp.ok) return {available: false};
-        const ct = resp.headers.get('content-type') || '';
-        if (!ct.includes('application/json')) return {available: false};
-        return (await resp.json()) as {available?: boolean};
-      })
-      .then((data) => {
-        if (cancelled) return;
-        setProxyMode(data.available ? 'proxy' : 'direct');
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setProxyMode('direct');
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [app.id, shouldTryProxy, reloadKey]);
-
-  const effectiveSrc =
-    proxyMode === 'proxy'
-      ? `/api/view?id=${encodeURIComponent(app.id)}`
-      : media.src;
-
-  // Important: NEVER give allow-same-origin to proxied HTML so third-party JS
-  // inside the proxied site gets an opaque origin and cannot access app storage/APIs.
-  const iframeSandbox =
-    proxyMode === 'proxy'
-      ? 'allow-scripts allow-forms allow-popups allow-presentation'
-      : 'allow-scripts allow-same-origin allow-forms allow-popups allow-presentation';
-
-  useEffect(() => {
-    if (proxyMode === 'checking') return;
     setLoading(true);
     setVideoError(false);
-    // Safety fallback in case a cross-origin frame never emits a load event
-    const timer = window.setTimeout(() => setLoading(false), 5500);
+    // Keep top shimmer bar brief so content renders visually as soon as first bytes arrive
+    const timer = window.setTimeout(() => setLoading(false), 2200);
     return () => window.clearTimeout(timer);
-  }, [reloadKey, effectiveSrc, proxyMode]);
+  }, [reloadKey, effectiveSrc]);
 
-  // Attach HLS.js for .m3u8 lecture streams on Android Chrome & desktop browsers
+  // Attach HLS.js for fast adaptive .m3u8 lecture streams on Android Chrome & desktop
   useEffect(() => {
     if (media.kind !== 'hls') return;
     const videoEl = videoRef.current;
@@ -113,7 +84,12 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
       videoEl.src = media.src;
       void videoEl.play().catch(() => undefined);
     } else if (Hls.isSupported()) {
-      hls = new Hls({enableWorker: true, lowLatencyMode: true});
+      hls = new Hls({
+        enableWorker: true,
+        lowLatencyMode: true,
+        maxBufferLength: 15,
+        startLevel: -1,
+      });
       hls.loadSource(media.src);
       hls.attachMedia(videoEl);
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
@@ -231,9 +207,7 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
                 </>
               ) : (
                 <span>
-                  {proxyMode === 'proxy'
-                    ? 'Protected Hidden Proxy'
-                    : 'Protected Hidden View'}
+                  {useProxy ? 'Fast Hidden Proxy' : 'Fast Hidden View'}
                 </span>
               )}
             </p>
@@ -248,7 +222,7 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
             title="Reload"
             className="min-w-[38px] min-h-[38px] rounded-xl bg-white/8 hover:bg-white/15 flex items-center justify-center text-slate-200 cursor-pointer"
           >
-            <RefreshCw className="w-4 h-4" />
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
           </button>
           <button
             type="button"
@@ -278,7 +252,7 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
       {/* Pinned Khatu Shyam Learning Brand Popup Bar — stays on top during video & page playback */}
       <div
         role="status"
-        className="shrink-0 z-20 bg-gradient-to-r from-[#07192d] via-[#0b2722] to-[#1a1632] border-b border-amber-400/45 px-3 py-2 shadow-[0_6px_22px_-8px_rgba(245,158,11,0.4)]"
+        className="shrink-0 z-20 bg-gradient-to-r from-[#07192d] via-[#0b2722] to-[#1a1632] border-b border-amber-400/45 px-3 py-2 shadow-[0_6px_22px_-8px_rgba(245,158,11,0.4)] relative overflow-hidden"
       >
         <div className="max-w-5xl mx-auto flex items-center justify-between gap-2.5">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -312,23 +286,21 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
             {isVideoLike ? 'Playing' : 'Official'}
           </span>
         </div>
+
+        {/* Non-blocking thin loading progress line so content displays instantly */}
+        {loading && !videoError && (
+          <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-amber-500/20 overflow-hidden">
+            <div className="h-full w-1/2 bg-gradient-to-r from-sky-400 via-amber-300 to-emerald-400 animate-pulse" />
+          </div>
+        )}
       </div>
 
-      {/* Player / Hidden Web Viewport */}
+      {/* Player / Hidden Web Viewport — renders immediately without blocking dark veil */}
       <div
         className={`flex-1 relative overflow-hidden ${
           isVideoLike ? 'bg-black' : 'bg-white'
         }`}
       >
-        {(loading || proxyMode === 'checking') && !videoError && (
-          <div className="absolute inset-0 z-10 bg-[#040710]/90 flex flex-col items-center justify-center gap-2.5 pointer-events-none">
-            <Loader2 className="w-7 h-7 text-amber-300 animate-spin" />
-            <span className="text-xs font-semibold tracking-wider text-amber-100 uppercase">
-              Loading {app.name}...
-            </span>
-          </div>
-        )}
-
         {usesNativeVideo ? (
           videoError ? (
             <div className="w-full h-full flex flex-col items-center justify-center gap-3 px-6 text-center bg-[#040710]">
@@ -353,7 +325,7 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
               autoPlay
               playsInline
               controlsList="nodownload"
-              preload="metadata"
+              preload="auto"
               onLoadedData={() => setLoading(false)}
               onCanPlay={() => setLoading(false)}
               onError={() => {
@@ -364,19 +336,18 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
             />
           )
         ) : (
-          proxyMode !== 'checking' && (
-            <iframe
-              key={`${reloadKey}-${proxyMode}`}
-              src={effectiveSrc}
-              title={app.name}
-              onLoad={() => setLoading(false)}
-              className="w-full h-full border-0"
-              sandbox={iframeSandbox}
-              allow="autoplay; fullscreen; picture-in-picture; encrypted-media; clipboard-write; microphone; camera; web-share"
-              allowFullScreen
-              referrerPolicy={proxyMode === 'proxy' ? 'no-referrer' : media.referrerPolicy}
-            />
-          )
+          <iframe
+            key={`${reloadKey}-${useProxy ? 'proxy' : 'direct'}`}
+            src={effectiveSrc}
+            title={app.name}
+            loading="eager"
+            onLoad={() => setLoading(false)}
+            className="w-full h-full border-0"
+            sandbox={iframeSandbox}
+            allow="autoplay; fullscreen; picture-in-picture; encrypted-media; clipboard-write; microphone; camera; web-share; storage-access"
+            allowFullScreen
+            referrerPolicy={useProxy ? 'no-referrer' : media.referrerPolicy}
+          />
         )}
       </div>
 

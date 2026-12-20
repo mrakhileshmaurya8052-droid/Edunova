@@ -127,6 +127,7 @@ export default function App() {
         <WebViewModal
           app={activeWebViewApp}
           settings={settings}
+          syncMode={syncMode}
           onClose={() => setActiveWebViewApp(null)}
         />
       )}

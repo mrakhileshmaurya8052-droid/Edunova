@@ -3,7 +3,7 @@ const DEFAULT_MAX_AGE_SECONDS = 60 * 60 * 24 * 30; // 30 days
 function getCookieAttributes(maxAgeSeconds: number): string {
   const isHttps =
     typeof window !== 'undefined' && window.location.protocol === 'https:';
-  const sameSite = isHttps ? 'SameSite=None; Secure' : 'SameSite=Lax';
+  const sameSite = isHttps ? 'SameSite=None; Secure; Partitioned' : 'SameSite=Lax';
   return `path=/; max-age=${maxAgeSeconds}; ${sameSite}`;
 }
 

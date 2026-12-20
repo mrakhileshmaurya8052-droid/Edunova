@@ -41,7 +41,9 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({settings, onClose})
 
   const handleWebLauncherDownload = () => {
     downloadWebShortcut(settings.appName);
-    setStatusMessage('Web launcher downloaded. Open the saved file anytime to launch EduNova.');
+    setStatusMessage(
+      `Web launcher downloaded. Open the saved file anytime to launch ${settings.appName}.`
+    );
   };
 
   return (

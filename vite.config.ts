@@ -15,9 +15,9 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg'],
         manifest: {
           id: '/',
-          name: 'EduNova Study App Store',
-          short_name: 'EduNova',
-          description: 'Curated education app hub with instant web and app access.',
+          name: 'Khatu Shyam Learning',
+          short_name: 'Khatu Shyam',
+          description: 'Curated education app hub with instant study app access.',
           theme_color: '#060914',
           background_color: '#060914',
           display: 'standalone',
@@ -35,6 +35,7 @@ export default defineConfig(() => {
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,woff,woff2}'],
           navigateFallback: '/index.html',
+          navigateFallbackDenylist: [/^\/api\//],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

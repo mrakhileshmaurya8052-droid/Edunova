@@ -1,11 +1,13 @@
 /**
- * Compress an uploaded image file to a compact base64 Data URL so QR codes,
- * logos, banners, and payment screenshots fit reliably inside localStorage.
+ * Compress an uploaded image file into a compact base64 Data URL so payment
+ * screenshots (including large Android PNGs!), QR codes, logos, and banners
+ * always fit reliably inside localStorage and cloud KV payloads.
  */
 export function readAndCompressImage(
   file: File,
-  maxDimension = 900,
-  quality = 0.78
+  maxDimension = 680,
+  quality = 0.62,
+  preserveTransparency = false
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -39,8 +41,18 @@ export function readAndCompressImage(
           resolve(result);
           return;
         }
+
+        // Fill white backdrop before JPEG export so transparent PNGs never turn black
+        if (!preserveTransparency) {
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, width, height);
+        }
         ctx.drawImage(img, 0, 0, width, height);
-        const mime = file.type === 'image/png' ? 'image/png' : 'image/jpeg';
+
+        const mime =
+          preserveTransparency && file.type === 'image/png'
+            ? 'image/png'
+            : 'image/jpeg';
         const compressed = canvas.toDataURL(mime, quality);
         resolve(compressed);
       };
@@ -71,6 +83,13 @@ export function normalizeTelegramUrl(raw: string): string {
   return `https://t.me/${trimmed.replace(/^\/+/, '')}`;
 }
 
+export function buildTelegramPrefillUrl(baseLink: string, text: string): string {
+  const url = normalizeTelegramUrl(baseLink);
+  if (url === '#') return '#';
+  const separator = url.includes('?') ? '&' : '?';
+  return `${url}${separator}text=${encodeURIComponent(text)}`;
+}
+
 export function formatShortDate(iso: string): string {
   try {
     return new Date(iso).toLocaleString('en-IN', {
@@ -82,4 +101,8 @@ export function formatShortDate(iso: string): string {
   } catch {
     return iso;
   }
+}
+
+export function normalizePhoneDigits(raw: string): string {
+  return raw.replace(/\D/g, '').slice(-10);
 }

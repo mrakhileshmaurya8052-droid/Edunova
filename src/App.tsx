@@ -5,6 +5,7 @@ import {AppStoreView} from './components/AppStoreView';
 import {DownloadModal} from './components/DownloadModal';
 import {PaymentView} from './components/PaymentView';
 import {PendingApprovalView} from './components/PendingApprovalView';
+import {StatusCheckModal} from './components/StatusCheckModal';
 import {WebViewModal} from './components/WebViewModal';
 import {useEduNovaStore} from './store/useEduNovaStore';
 import {AppItem, UserFlowStep} from './types';
@@ -26,9 +27,12 @@ export default function App() {
     session,
     currentSubmission,
     storageWarning,
+    syncMode,
     unlockAccess,
     submitPayment,
+    manualApproveByPhone,
     resetSubmission,
+    selectSubmission,
     updateSubmissionStatus,
     deleteSubmission,
     updateSettings,
@@ -37,10 +41,14 @@ export default function App() {
     deleteApp,
     resetAppsToDefault,
     refreshFromStorage,
+    getFreshSubmissions,
+    exportBackupJson,
+    importBackupJson,
   } = useEduNovaStore();
 
   const [onAdminRoute, setOnAdminRoute] = useState<boolean>(() => isAdminRoute());
   const [showDownload, setShowDownload] = useState(false);
+  const [showStatusModal, setShowStatusModal] = useState(false);
   const [activeWebViewApp, setActiveWebViewApp] = useState<AppItem | null>(null);
 
   useEffect(() => {
@@ -75,6 +83,11 @@ export default function App() {
         settings={settings}
         apps={apps}
         submissions={submissions}
+        syncMode={syncMode}
+        onRefresh={refreshFromStorage}
+        onManualApprove={manualApproveByPhone}
+        onExportBackup={exportBackupJson}
+        onImportBackup={importBackupJson}
         onClose={handleExitAdmin}
         onUpdateSettings={updateSettings}
         onUpdateApp={updateApp}
@@ -121,6 +134,7 @@ export default function App() {
           settings={settings}
           onUnlock={unlockAccess}
           onOpenDownload={() => setShowDownload(true)}
+          onCheckStatus={() => setShowStatusModal(true)}
         />
       )}
 
@@ -168,6 +182,15 @@ export default function App() {
         <DownloadModal
           settings={settings}
           onClose={() => setShowDownload(false)}
+        />
+      )}
+
+      {showStatusModal && (
+        <StatusCheckModal
+          currentSubmission={currentSubmission}
+          getFreshSubmissions={getFreshSubmissions}
+          onSelectSubmission={(sub) => selectSubmission(sub.id)}
+          onClose={() => setShowStatusModal(false)}
         />
       )}
     </>

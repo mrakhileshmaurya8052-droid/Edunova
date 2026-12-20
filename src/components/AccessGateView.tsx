@@ -2,6 +2,7 @@ import React, {useState} from 'react';
 import {
   ArrowRight,
   Check,
+  CheckCircle2,
   Download,
   Eye,
   EyeOff,
@@ -15,12 +16,14 @@ interface AccessGateViewProps {
   settings: EduNovaSettings;
   onUnlock: () => void;
   onOpenDownload: () => void;
+  onCheckStatus: () => void;
 }
 
 export const AccessGateView: React.FC<AccessGateViewProps> = ({
   settings,
   onUnlock,
   onOpenDownload,
+  onCheckStatus,
 }) => {
   const [code, setCode] = useState('');
   const [showCode, setShowCode] = useState(false);
@@ -57,15 +60,15 @@ export const AccessGateView: React.FC<AccessGateViewProps> = ({
         {/* Compact top utility bar */}
         <header className="w-full max-w-5xl mx-auto px-4 pt-4 pb-2 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-white p-0.5 ring-1 ring-sky-400/50 shadow-[0_4px_16px_rgba(56,189,248,0.28)] overflow-hidden shrink-0">
+            <div className="w-10 h-10 rounded-xl bg-[#050d24] ring-1 ring-amber-400/60 shadow-[0_4px_16px_rgba(245,158,11,0.3)] overflow-hidden shrink-0">
               <img
                 src={settings.storeLogoDataUrl || GENERATED_ASSETS.logoMark}
                 alt={settings.appName}
                 referrerPolicy="no-referrer"
-                className="w-full h-full object-cover rounded-[10px]"
+                className="w-full h-full object-cover"
               />
             </div>
-            <span className="font-display text-xl sm:text-2xl font-extrabold tracking-wider text-white uppercase truncate">
+            <span className="font-display text-[15px] sm:text-2xl font-extrabold tracking-wide sm:tracking-wider leading-tight text-white uppercase truncate">
               {settings.appName}
             </span>
           </div>
@@ -178,12 +181,21 @@ export const AccessGateView: React.FC<AccessGateViewProps> = ({
                   Continue to Payment
                   <ArrowRight className="w-4 h-4" />
                 </button>
+
+                <button
+                  type="button"
+                  onClick={onCheckStatus}
+                  className="w-full h-11 rounded-full border border-emerald-400/45 bg-emerald-500/12 hover:bg-emerald-500/22 text-emerald-200 text-xs font-bold tracking-wider uppercase flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  Check My Status
+                </button>
               </form>
             </div>
 
             <div className="mt-6 pt-4 border-t border-amber-500/20 flex items-center justify-between gap-3 text-xs text-amber-100/70">
               <span>Step 1 of 3 · Entry Gate</span>
-              <span className="text-emerald-300/90 font-semibold">EduNova Verified</span>
+              <span className="text-emerald-300/90 font-semibold">Verified Portal</span>
             </div>
           </div>
         </div>

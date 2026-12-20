@@ -14,7 +14,11 @@ import {TopCheckPopup} from './TopCheckPopup';
 
 interface PaymentViewProps {
   settings: EduNovaSettings;
-  onSubmit: (payload: {name: string; phone: string; screenshotDataUrl: string}) => void;
+  onSubmit: (payload: {
+    name: string;
+    phone: string;
+    screenshotDataUrl: string;
+  }) => Promise<{ok: boolean; error?: string}>;
 }
 
 export const PaymentView: React.FC<PaymentViewProps> = ({
@@ -26,6 +30,7 @@ export const PaymentView: React.FC<PaymentViewProps> = ({
   const [phone, setPhone] = useState('');
   const [screenshot, setScreenshot] = useState<string>('');
   const [uploading, setUploading] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [copiedUpi, setCopiedUpi] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -39,7 +44,7 @@ export const PaymentView: React.FC<PaymentViewProps> = ({
     setUploading(true);
     setError(null);
     try {
-      const compressed = await readAndCompressImage(file, 800, 0.72);
+      const compressed = await readAndCompressImage(file, 640, 0.58, false);
       setScreenshot(compressed);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to upload screenshot.');
@@ -59,7 +64,7 @@ export const PaymentView: React.FC<PaymentViewProps> = ({
     }
   };
 
-  const handleFormSubmit = (e: React.FormEvent) => {
+  const handleFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!screenshot) {
       setError('Please upload your payment screenshot first.');
@@ -75,11 +80,19 @@ export const PaymentView: React.FC<PaymentViewProps> = ({
       return;
     }
     setError(null);
-    onSubmit({
-      name: name.trim(),
-      phone: phone.trim(),
-      screenshotDataUrl: screenshot,
-    });
+    setSubmitting(true);
+    try {
+      const result = await onSubmit({
+        name: name.trim(),
+        phone: phone.trim(),
+        screenshotDataUrl: screenshot,
+      });
+      if (!result.ok) {
+        setError(result.error || 'Could not submit payment request. Please try again.');
+      }
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -260,10 +273,11 @@ export const PaymentView: React.FC<PaymentViewProps> = ({
             {/* 4. Submit Button */}
             <button
               type="submit"
-              className="w-full h-12 rounded-full nova-open-btn text-white text-sm font-bold tracking-wide uppercase flex items-center justify-center gap-2 cursor-pointer"
+              disabled={submitting || uploading}
+              className="w-full h-12 rounded-full nova-open-btn text-white text-sm font-bold tracking-wide uppercase flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
             >
-              Submit Payment Details
-              <ArrowRight className="w-4 h-4" />
+              {submitting ? 'Submitting...' : 'Submit Payment Details'}
+              {!submitting && <ArrowRight className="w-4 h-4" />}
             </button>
           </form>
         </div>

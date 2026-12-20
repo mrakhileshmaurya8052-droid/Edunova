@@ -1,21 +1,28 @@
-import React, {useRef, useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import {
   Check,
   CheckCircle2,
+  Download,
   ExternalLink,
   Globe,
+  Image as ImageIcon,
   ImagePlus,
   Lock,
   Plus,
+  RefreshCw,
   RotateCcw,
   Save,
   Send,
   ShieldCheck,
   Smartphone,
   Trash2,
+  Upload,
+  UserPlus,
   X,
   XCircle,
 } from 'lucide-react';
+import {GENERATED_ASSETS} from '../data/defaults';
+import {SyncMode} from '../store/useEduNovaStore';
 import {
   AppItem,
   ApprovalStatus,
@@ -34,6 +41,11 @@ interface AdminPanelProps {
   settings: EduNovaSettings;
   apps: AppItem[];
   submissions: PaymentSubmission[];
+  syncMode: SyncMode;
+  onRefresh: () => Promise<unknown> | void;
+  onManualApprove: (name: string, phone: string) => Promise<void>;
+  onExportBackup: () => string;
+  onImportBackup: (raw: string) => Promise<boolean>;
   onClose: () => void;
   onUpdateSettings: (patch: Partial<EduNovaSettings>) => void;
   onUpdateApp: (id: string, patch: Partial<AppItem>) => void;
@@ -50,6 +62,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   settings,
   apps,
   submissions,
+  syncMode,
+  onRefresh,
+  onManualApprove,
+  onExportBackup,
+  onImportBackup,
   onClose,
   onUpdateSettings,
   onUpdateApp,
@@ -65,6 +82,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [tab, setTab] = useState<AdminTab>('approvals');
   const [toast, setToast] = useState<string | null>(null);
   const [previewImg, setPreviewImg] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+
+  // Manual quick-approve draft
+  const [manualName, setManualName] = useState('');
+  const [manualPhone, setManualPhone] = useState('');
 
   // Add new app draft
   const [newAppName, setNewAppName] = useState('');
@@ -79,10 +101,73 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const storeLogoInputRef = useRef<HTMLInputElement | null>(null);
   const bannerInputRef = useRef<HTMLInputElement | null>(null);
   const newAppLogoInputRef = useRef<HTMLInputElement | null>(null);
+  const importBackupRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setDraft(settings);
+  }, [settings]);
+
+  // Auto-refresh incoming requests every 5 seconds while Admin Panel is open
+  useEffect(() => {
+    if (!authenticated) return;
+    void onRefresh();
+    const timer = window.setInterval(() => {
+      void onRefresh();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [authenticated, onRefresh]);
 
   const showToast = (msg: string) => {
     setToast(msg);
-    window.setTimeout(() => setToast(null), 2400);
+    window.setTimeout(() => setToast(null), 2600);
+  };
+
+  const handleManualRefresh = async () => {
+    setRefreshing(true);
+    try {
+      await onRefresh();
+      showToast('Requests refreshed.');
+    } finally {
+      window.setTimeout(() => setRefreshing(false), 350);
+    }
+  };
+
+  const handleQuickApprove = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const digits = manualPhone.replace(/\D/g, '');
+    if (digits.length < 10) {
+      showToast('Enter a valid 10-digit mobile number.');
+      return;
+    }
+    await onManualApprove(manualName.trim() || 'Student', manualPhone.trim());
+    setManualName('');
+    setManualPhone('');
+    showToast('Student approved successfully.');
+  };
+
+  const handleExport = () => {
+    const raw = onExportBackup();
+    const blob = new Blob([raw], {type: 'application/json'});
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `khatu_shyam_learning_backup_${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    showToast('Backup JSON downloaded.');
+  };
+
+  const handleImport = async (file: File | undefined) => {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const ok = await onImportBackup(text);
+      showToast(ok ? 'Backup restored successfully.' : 'Invalid backup JSON file.');
+    } catch {
+      showToast('Failed to read backup file.');
+    }
   };
 
   const handleLogin = (e: React.FormEvent) => {
@@ -99,11 +184,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const handleImageUpload = async (
     file: File | undefined,
     onDone: (dataUrl: string) => void,
-    maxDim = 700
+    maxDim = 640
   ) => {
     if (!file) return;
     try {
-      const compressed = await readAndCompressImage(file, maxDim, 0.78);
+      const compressed = await readAndCompressImage(file, maxDim, 0.72, false);
       onDone(compressed);
     } catch {
       showToast('Could not read the selected image.');
@@ -286,6 +371,94 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           {/* TAB 1: APPROVALS */}
           {tab === 'approvals' && (
             <section className="space-y-4">
+              {/* Sync Mode Banner */}
+              <div
+                className={`rounded-2xl border px-4 py-3 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                  syncMode === 'cloud'
+                    ? 'border-emerald-400/45 bg-emerald-950/60 text-emerald-100'
+                    : 'border-amber-400/40 bg-amber-950/45 text-amber-100'
+                }`}
+              >
+                <div className="min-w-0">
+                  <p className="font-bold">
+                    {syncMode === 'cloud'
+                      ? 'Cloud Sync Active — All Devices Connected'
+                      : 'Local-Only Mode (Connect Redis on Vercel for Cross-Device Sync)'}
+                  </p>
+                  <p className="opacity-85 mt-0.5 leading-relaxed">
+                    {syncMode === 'cloud'
+                      ? 'New apps added here appear live on student phones, and submitted payment requests appear here automatically.'
+                      : 'On Vercel, open your project → Storage → Create Free Upstash Redis / KV → Connect to Project → Redeploy. Once connected, every app edit and student request syncs across all devices automatically.'}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const studentUrl = `${window.location.origin}/`;
+                      void navigator.clipboard?.writeText(studentUrl);
+                      showToast(`Student link copied: ${studentUrl}`);
+                    }}
+                    className="min-h-[38px] px-3 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/40 text-sky-100 font-bold whitespace-nowrap cursor-pointer"
+                  >
+                    Copy Student Link
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const adminUrl = `${window.location.origin}/admin`;
+                      void navigator.clipboard?.writeText(adminUrl);
+                      showToast(`Admin link copied: ${adminUrl}`);
+                    }}
+                    className="min-h-[38px] px-3 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-100 font-bold whitespace-nowrap cursor-pointer"
+                  >
+                    Copy Admin Link
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleManualRefresh()}
+                    disabled={refreshing}
+                    className="min-h-[38px] px-3.5 rounded-xl bg-white/10 hover:bg-white/20 text-white font-bold flex items-center justify-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-60"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+                    Refresh
+                  </button>
+                </div>
+              </div>
+
+              {/* Manual Quick Approve by Mobile Number */}
+              <form
+                onSubmit={(e) => void handleQuickApprove(e)}
+                className="rounded-2xl border border-sky-400/30 bg-[#091224] p-4 space-y-3"
+              >
+                <h4 className="font-display text-sm font-bold text-white flex items-center gap-2 uppercase">
+                  <UserPlus className="w-4 h-4 text-sky-300" />
+                  Quick Approve Student by Number
+                </h4>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <input
+                    type="text"
+                    value={manualName}
+                    onChange={(e) => setManualName(e.target.value)}
+                    placeholder="Student name"
+                    className="h-10 rounded-xl bg-[#060914] border border-slate-700 px-3 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
+                  />
+                  <input
+                    type="tel"
+                    value={manualPhone}
+                    onChange={(e) => setManualPhone(e.target.value)}
+                    placeholder="10-digit mobile number"
+                    className="h-10 rounded-xl bg-[#060914] border border-slate-700 px-3 text-sm text-white tabular-nums placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
+                  />
+                  <button
+                    type="submit"
+                    className="h-10 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold uppercase tracking-wider cursor-pointer"
+                  >
+                    Approve Instantly
+                  </button>
+                </div>
+              </form>
+
               <div className="flex items-center justify-between gap-3">
                 <h3 className="font-display text-lg font-bold text-white">
                   Student Payment Requests
@@ -312,18 +485,24 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       className="nova-store-card rounded-2xl p-4 space-y-3"
                     >
                       <div className="flex items-start gap-3.5">
-                        <button
-                          type="button"
-                          onClick={() => setPreviewImg(sub.screenshotDataUrl)}
-                          className="w-20 h-20 rounded-xl overflow-hidden border border-amber-400/40 shrink-0 cursor-pointer hover:opacity-90"
-                          title="Click to enlarge screenshot"
-                        >
-                          <img
-                            src={sub.screenshotDataUrl}
-                            alt={`Proof from ${sub.name}`}
-                            className="w-full h-full object-cover"
-                          />
-                        </button>
+                        {sub.screenshotDataUrl ? (
+                          <button
+                            type="button"
+                            onClick={() => setPreviewImg(sub.screenshotDataUrl)}
+                            className="w-20 h-20 rounded-xl overflow-hidden border border-amber-400/40 shrink-0 cursor-pointer hover:opacity-90"
+                            title="Click to enlarge screenshot"
+                          >
+                            <img
+                              src={sub.screenshotDataUrl}
+                              alt={`Proof from ${sub.name}`}
+                              className="w-full h-full object-cover"
+                            />
+                          </button>
+                        ) : (
+                          <div className="w-20 h-20 rounded-xl bg-white/5 border border-amber-400/30 flex items-center justify-center shrink-0">
+                            <ImageIcon className="w-7 h-7 text-amber-300/60" />
+                          </div>
+                        )}
                         <div className="min-w-0 flex-1">
                           <h4 className="font-bold text-white truncate">{sub.name}</h4>
                           <p className="text-xs text-sky-300 font-mono tabular-nums mt-0.5">
@@ -562,18 +741,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   <h4 className="font-display text-sm font-bold text-white uppercase">
                     Store Brand Logo
                   </h4>
-                  <div className="w-32 h-32 rounded-xl bg-white p-2 flex items-center justify-center overflow-hidden">
-                    {draft.storeLogoDataUrl ? (
-                      <img
-                        src={draft.storeLogoDataUrl}
-                        alt="Uploaded Store Logo"
-                        className="w-full h-full object-contain"
-                      />
-                    ) : (
-                      <span className="text-[11px] text-slate-600 font-semibold px-2">
-                        Using Default EduNova Logo
-                      </span>
-                    )}
+                  <div className="w-32 h-32 rounded-2xl bg-[#050d24] ring-1 ring-amber-400/50 flex items-center justify-center overflow-hidden">
+                    <img
+                      src={draft.storeLogoDataUrl || GENERATED_ASSETS.logoMark}
+                      alt="Store Brand Logo"
+                      className="w-full h-full object-cover"
+                    />
                   </div>
                   <input
                     ref={storeLogoInputRef}
@@ -626,7 +799,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       />
                     ) : (
                       <span className="text-[11px] text-sky-200/80 font-semibold px-3">
-                        Using Default Cosmic EduNova Banner
+                        Using Default Cosmic Banner
                       </span>
                     )}
                   </div>
@@ -853,7 +1026,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   label="Web / APK Download URL (Optional)"
                   value={draft.webDownloadUrl ?? ''}
                   onChange={(v) => setDraft((d) => ({...d, webDownloadUrl: v}))}
-                  placeholder="https://example.com/edunova.apk"
+                  placeholder="https://example.com/khatushyamlearning.apk"
                 />
                 <Field
                   label="Owner Display Name"
@@ -862,13 +1035,43 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 />
               </div>
 
-              <button
-                type="submit"
-                className="w-full sm:w-auto min-h-[48px] px-8 rounded-full nova-open-btn text-white text-sm font-extrabold uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <Save className="w-4 h-4" />
-                Save All Settings
-              </button>
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="submit"
+                  className="w-full sm:w-auto min-h-[48px] px-8 rounded-full nova-open-btn text-white text-sm font-extrabold uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Save className="w-4 h-4" />
+                  Save All Settings
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleExport}
+                  className="min-h-[48px] px-5 rounded-full border border-sky-400/40 bg-sky-500/12 hover:bg-sky-500/22 text-sky-200 text-xs font-bold uppercase tracking-wider flex items-center gap-2 cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  Export Backup
+                </button>
+
+                <input
+                  ref={importBackupRef}
+                  type="file"
+                  accept="application/json,.json"
+                  className="hidden"
+                  onChange={(e) => {
+                    void handleImport(e.target.files?.[0]);
+                    e.target.value = '';
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => importBackupRef.current?.click()}
+                  className="min-h-[48px] px-5 rounded-full border border-amber-400/40 bg-amber-500/12 hover:bg-amber-500/22 text-amber-200 text-xs font-bold uppercase tracking-wider flex items-center gap-2 cursor-pointer"
+                >
+                  <Upload className="w-4 h-4" />
+                  Import Backup
+                </button>
+              </div>
             </form>
           )}
         </div>
@@ -933,6 +1136,12 @@ const AppEditorRow: React.FC<AppEditorRowProps> = ({app, onUpdate, onDelete}) =>
   const [openType, setOpenType] = useState<OpenType>(app.openType);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
 
+  useEffect(() => {
+    setName(app.name);
+    setUrl(app.url);
+    setOpenType(app.openType);
+  }, [app.name, app.url, app.openType]);
+
   return (
     <div className="nova-store-card rounded-2xl p-4 space-y-3">
       <div className="flex items-center gap-3">
@@ -960,8 +1169,8 @@ const AppEditorRow: React.FC<AppEditorRowProps> = ({app, onUpdate, onDelete}) =>
         type="text"
         value={url}
         onChange={(e) => setUrl(e.target.value)}
-        placeholder="https://..."
-        aria-label="App URL"
+        placeholder="Hidden target link (https://...)"
+        aria-label="Hidden target link"
         className="w-full h-10 rounded-lg bg-[#060914] border border-slate-700 px-3 text-xs text-sky-200 focus:outline-none focus:border-amber-400"
       />
 
@@ -999,7 +1208,7 @@ const AppEditorRow: React.FC<AppEditorRowProps> = ({app, onUpdate, onDelete}) =>
           onChange={(e) => {
             const file = e.target.files?.[0];
             if (!file) return;
-            void readAndCompressImage(file, 256, 0.8).then((logoDataUrl) => {
+            void readAndCompressImage(file, 256, 0.78, false).then((logoDataUrl) => {
               onUpdate({logoDataUrl});
             });
             e.target.value = '';

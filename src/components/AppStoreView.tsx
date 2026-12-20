@@ -78,15 +78,15 @@ export const AppStoreView: React.FC<AppStoreViewProps> = ({
           {/* Row 1: Logo + Wordmark + LIVE / Download / Admin */}
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
-              <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-white p-0.5 ring-1 ring-sky-400/55 shadow-[0_4px_16px_rgba(14,165,233,0.28)] overflow-hidden shrink-0">
+              <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-[#050d24] ring-1 ring-amber-400/65 shadow-[0_4px_16px_rgba(245,158,11,0.3)] overflow-hidden shrink-0">
                 <img
                   src={settings.storeLogoDataUrl || GENERATED_ASSETS.logoMark}
                   alt={settings.appName}
                   referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover rounded-[10px]"
+                  className="w-full h-full object-cover"
                 />
               </div>
-              <h1 className="font-display text-xl sm:text-2xl font-extrabold tracking-wider text-white uppercase truncate">
+              <h1 className="font-display text-[16px] sm:text-2xl font-extrabold tracking-wide sm:tracking-wider leading-tight text-white uppercase truncate">
                 {settings.appName}
               </h1>
             </div>
@@ -159,7 +159,7 @@ export const AppStoreView: React.FC<AppStoreViewProps> = ({
                   />
                   <div className="absolute inset-0 bg-gradient-to-t from-[#060914]/82 via-[#060914]/25 to-[#060914]/30" />
                   <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-6 pb-4">
-                    <h2 className="font-display text-3xl sm:text-5xl font-extrabold tracking-[0.06em] text-white drop-shadow-[0_4px_18px_rgba(0,0,0,0.85)] uppercase">
+                    <h2 className="font-display text-2xl sm:text-4xl lg:text-5xl font-extrabold tracking-[0.04em] text-white drop-shadow-[0_4px_18px_rgba(0,0,0,0.85)] uppercase leading-tight [text-wrap:balance]">
                       {slide.title}
                     </h2>
                     <div className="mt-1.5 sm:mt-2 flex items-center gap-2.5 text-amber-300 font-bold text-[11px] sm:text-sm tracking-[0.22em] uppercase drop-shadow-[0_2px_10px_rgba(0,0,0,0.8)]">
@@ -251,7 +251,7 @@ export const AppStoreView: React.FC<AppStoreViewProps> = ({
                     </h3>
 
                     <p className="mt-1 text-[11px] text-amber-200/60 truncate w-full">
-                      {app.openType === 'webview' ? 'In-App WebView' : 'Open in Browser'}
+                      {app.openType === 'webview' ? 'Protected In-App View' : 'Tap to Launch'}
                     </p>
 
                     <button
@@ -287,12 +287,12 @@ export const AppStoreView: React.FC<AppStoreViewProps> = ({
         {activeTab === 'owner' && (
           <section className="max-w-2xl mx-auto space-y-4 pt-2">
             <div className="nova-store-card rounded-3xl p-6 sm:p-7 text-center">
-              <div className="mx-auto w-20 h-20 rounded-2xl bg-white p-1 ring-2 ring-amber-300/60 shadow-xl overflow-hidden mb-4">
+              <div className="mx-auto w-20 h-20 rounded-full bg-[#050d24] ring-2 ring-amber-400/70 shadow-xl overflow-hidden mb-4">
                 <img
                   src={settings.storeLogoDataUrl || GENERATED_ASSETS.logoMark}
                   alt={settings.ownerName}
                   referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover rounded-xl"
+                  className="w-full h-full object-cover"
                 />
               </div>
               <h2 className="font-display text-2xl font-extrabold text-white uppercase tracking-wide">

@@ -32,6 +32,7 @@ import {
   normalizeTelegramUrl,
   readAndCompressImage,
 } from '../utils/image';
+import {describeMediaKind} from '../utils/media';
 import {AppLogoMark} from './AppLogoMark';
 
 interface AdminPanelProps {
@@ -628,9 +629,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     </button>
                   </div>
                 </div>
-                <p className="text-[11px] text-slate-300/80">
-                  Website links use the secure <strong>Hidden Proxy</strong> (/api/view) on Vercel so the real URL stays hidden even in the player frame. YouTube, Drive, Docs, PDFs, MP4, and HLS (.m3u8) streams play directly inside the hidden player with the {settings.appName} popup bar pinned on top.
-                </p>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-[11px] text-slate-300/80">
+                    Supports Websites (Hidden Proxy / Direct), YouTube videos &amp; playlists, Vimeo, Dailymotion, Loom, Streamable, Facebook/Instagram videos, Drive files &amp; folders, Dropbox, Docs/Office/PDFs, Images, Audio, MP4, and HLS (.m3u8).
+                  </p>
+                  {newAppUrl.trim() && (
+                    <span className="text-[11px] font-bold text-emerald-300 whitespace-nowrap shrink-0">
+                      Detected: {describeMediaKind(newAppUrl)}
+                    </span>
+                  )}
+                </div>
               </form>
 
               {/* Edit Existing Apps */}

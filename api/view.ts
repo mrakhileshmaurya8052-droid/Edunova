@@ -20,7 +20,7 @@ const STATE_KEY = 'edunova_cloud_state_v1';
 const MAX_REDIRECTS = 3;
 const MAX_BYTES = 4 * 1024 * 1024; // 4 MB cap (under Vercel 4.5 MB limit)
 const FETCH_TIMEOUT_MS = 8000;
-const APPS_CACHE_TTL_MS = 30_000;
+const APPS_CACHE_TTL_MS = 10_000;
 const DNS_CACHE_TTL_MS = 5 * 60_000;
 
 let appsCache: {map: Map<string, string>; expiresAt: number} | null = null;
@@ -76,10 +76,11 @@ function safeParseState(raw: unknown): StoredState | null {
 
 async function lookupAppUrl(
   config: {url: string; token: string},
-  appId: string
+  appId: string,
+  bypassCache = false
 ): Promise<string | null> {
   const now = Date.now();
-  if (appsCache && appsCache.expiresAt > now) {
+  if (!bypassCache && appsCache && appsCache.expiresAt > now) {
     const cached = appsCache.map.get(appId);
     if (cached) return cached;
   }
@@ -282,6 +283,20 @@ function injectBaseTag(html: string, finalUrl: URL): string {
   return `<!doctype html><html><head>${injection}</head><body>${cleaned}</body></html>`;
 }
 
+function looksLikeHtml(buf: ArrayBuffer): boolean {
+  const sample = new TextDecoder('utf-8')
+    .decode(buf.slice(0, 512))
+    .trimStart()
+    .toLowerCase();
+  return (
+    sample.startsWith('<!doctype html') ||
+    sample.startsWith('<html') ||
+    sample.startsWith('<head') ||
+    sample.startsWith('<body') ||
+    sample.includes('<html')
+  );
+}
+
 function getQueryParam(req: ReqLike, key: string): string {
   const fromQuery = req.query?.[key];
   if (typeof fromQuery === 'string') return fromQuery.trim();
@@ -297,6 +312,33 @@ function getQueryParam(req: ReqLike, key: string): string {
     }
   }
   return '';
+}
+
+function renderProxyNoticeHtml(title: string, message: string): string {
+  const safeTitle = escapeHtmlAttr(title);
+  const safeMessage = escapeHtmlAttr(message);
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>${safeTitle}</title>
+<style>
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#060914;color:#f1f5f9;font-family:system-ui,-apple-system,sans-serif;padding:24px;text-align:center}
+.card{max-width:420px;background:#0b1328;border:1px solid rgba(251,191,36,.35);border-radius:20px;padding:24px}
+h1{font-size:18px;margin:0 0 8px;color:#fde68a}
+p{font-size:13px;line-height:1.55;margin:0;color:#cbd5e1}
+</style>
+</head>
+<body><div class="card"><h1>${safeTitle}</h1><p>${safeMessage}</p></div></body>
+</html>`;
+}
+
+function getCharset(contentType: string): string {
+  const match = contentType.match(/charset=([^;]+)/i);
+  const raw = match?.[1]?.trim().replace(/^["']|["']$/g, '').toLowerCase();
+  if (!raw) return 'utf-8';
+  return raw;
 }
 
 function applySecurityHeaders(res: ResLike, cacheControl = 'no-store') {
@@ -316,6 +358,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
 
   const appId = getQueryParam(req, 'id');
   const checkOnly = getQueryParam(req, 'check') === '1';
+  const fresh = getQueryParam(req, 'fresh') === '1';
 
   if (!appId || !/^[a-zA-Z0-9_-]{1,80}$/.test(appId)) {
     res.status(400).json({available: false, error: 'Invalid app id'});
@@ -333,7 +376,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
   }
 
   try {
-    const targetUrl = await lookupAppUrl(config, appId);
+    const targetUrl = await lookupAppUrl(config, appId, fresh);
     if (!targetUrl) {
       if (checkOnly) {
         res.status(200).json({available: false, reason: 'app_not_found'});
@@ -351,28 +394,49 @@ export default async function handler(req: ReqLike, res: ResLike) {
     }
 
     const {response, finalUrl} = await fetchWithSafeRedirects(targetUrl);
-    const contentType = (
-      response.headers.get('content-type') || 'application/octet-stream'
-    ).toLowerCase();
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
 
     const contentLength = Number(response.headers.get('content-length') || '0');
     if (contentLength > MAX_BYTES) {
-      res.status(413).json({error: 'Target content too large for proxy'});
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res
+        .status(413)
+        .send(
+          renderProxyNoticeHtml(
+            'Large Page Detected',
+            'This page is larger than the proxy limit. Tap the Proxy button in the top bar to switch to Direct mode.'
+          )
+        );
       return;
     }
 
     const arrayBuf = await response.arrayBuffer();
     if (arrayBuf.byteLength > MAX_BYTES) {
-      res.status(413).json({error: 'Target content too large for proxy'});
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res
+        .status(413)
+        .send(
+          renderProxyNoticeHtml(
+            'Large Page Detected',
+            'This page is larger than the proxy limit. Tap the Proxy button in the top bar to switch to Direct mode.'
+          )
+        );
       return;
     }
 
     const isHtml =
       contentType.includes('text/html') ||
-      contentType.includes('application/xhtml+xml');
+      contentType.includes('application/xhtml+xml') ||
+      ((!contentType || contentType.includes('application/octet-stream')) &&
+        looksLikeHtml(arrayBuf));
 
     if (isHtml) {
-      const rawHtml = new TextDecoder('utf-8').decode(arrayBuf);
+      let rawHtml: string;
+      try {
+        rawHtml = new TextDecoder(getCharset(contentType)).decode(arrayBuf);
+      } catch {
+        rawHtml = new TextDecoder('utf-8').decode(arrayBuf);
+      }
       const rewritten = injectBaseTag(rawHtml, finalUrl);
       applySecurityHeaders(res, 'no-store');
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -395,13 +459,28 @@ export default async function handler(req: ReqLike, res: ResLike) {
       return;
     }
 
-    res.status(415).json({error: 'Unsupported content type for hidden proxy'});
-  } catch (err) {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res
+      .status(415)
+      .send(
+        renderProxyNoticeHtml(
+          'Switch to Direct Mode',
+          'This link format works best directly. Tap the Proxy button in the top bar to switch to Direct Hidden mode.'
+        )
+      );
+  } catch {
     if (checkOnly) {
       res.status(200).json({available: false, reason: 'blocked_or_unreachable'});
       return;
     }
-    const msg = err instanceof Error ? err.message : 'Unable to load content';
-    res.status(502).json({error: msg});
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res
+      .status(502)
+      .send(
+        renderProxyNoticeHtml(
+          'Unable to Open in Proxy Mode',
+          'This website did not respond inside Proxy mode. Tap the Proxy button in the top bar to try Direct Hidden mode, or tap Reload.'
+        )
+      );
   }
 }

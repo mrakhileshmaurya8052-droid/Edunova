@@ -3,16 +3,24 @@ import Hls from 'hls.js';
 import {
   ArrowLeft,
   CheckCircle2,
+  FileText,
+  Headphones,
+  Image as ImageIcon,
+  Layers,
   Maximize2,
   Minimize2,
   Play,
   RefreshCw,
+  Send,
   ShieldCheck,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {GENERATED_ASSETS} from '../data/defaults';
 import {SyncMode} from '../store/useEduNovaStore';
 import {AppItem, EduNovaSettings} from '../types';
+import {normalizeTelegramUrl} from '../utils/image';
 import {resolveHiddenMedia} from '../utils/media';
 
 interface WebViewModalProps {
@@ -32,24 +40,38 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
   const [loading, setLoading] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [videoError, setVideoError] = useState(false);
+  const [imgZoomed, setImgZoomed] = useState(false);
+  const [useAltPdf, setUseAltPdf] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
   const media = useMemo(() => resolveHiddenMedia(app.url), [app.url]);
+  const canUseProxy = media.kind === 'page' && syncMode === 'cloud';
+  const [proxyOverride, setProxyOverride] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    setProxyOverride(null);
+    setUseAltPdf(false);
+    setImgZoomed(false);
+  }, [app.id]);
+
+  const useProxy = canUseProxy && (proxyOverride ?? app.useProxy !== false);
+
   const isVideoLike =
     media.kind === 'video' ||
     media.kind === 'hls' ||
     media.kind === 'youtube' ||
     media.kind === 'embed';
+  const isAudio = media.kind === 'audio';
+  const isImage = media.kind === 'image';
+  const isPdf = media.kind === 'pdf';
   const usesNativeVideo = media.kind === 'video' || media.kind === 'hls';
 
-  // Instant 0ms decision using already-known syncMode — zero blocking preflight fetch!
-  const useProxy =
-    media.kind === 'page' && app.useProxy !== false && syncMode === 'cloud';
-
   const effectiveSrc = useProxy
-    ? `/api/view?id=${encodeURIComponent(app.id)}`
-    : media.src;
+    ? `/api/view?id=${encodeURIComponent(app.id)}${reloadKey > 0 ? `&fresh=1&r=${reloadKey}` : ''}`
+    : isPdf && useAltPdf && media.altSrc
+      ? media.altSrc
+      : media.src;
 
   // Important:
   //  - Hidden Proxy mode: NEVER grant allow-same-origin so third-party JS gets an
@@ -63,11 +85,11 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
   const brandLogo = settings.storeLogoDataUrl || GENERATED_ASSETS.logoMark;
   const popupMessage =
     settings.popupText.trim() || `${settings.appName} Official Player`;
+  const adminTelegramUrl = normalizeTelegramUrl(settings.telegramLink);
 
   useEffect(() => {
     setLoading(true);
     setVideoError(false);
-    // Keep top shimmer bar brief so content renders visually as soon as first bytes arrive
     const timer = window.setTimeout(() => setLoading(false), 2200);
     return () => window.clearTimeout(timer);
   }, [reloadKey, effectiveSrc]);
@@ -114,7 +136,11 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
 
   // Background playback branding via Media Session API (no raw URL shown on lock screen)
   useEffect(() => {
-    if (!usesNativeVideo || typeof navigator === 'undefined' || !('mediaSession' in navigator)) {
+    if (
+      (!usesNativeVideo && !isAudio) ||
+      typeof navigator === 'undefined' ||
+      !('mediaSession' in navigator)
+    ) {
       return;
     }
     try {
@@ -134,7 +160,7 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
         // Ignore cleanup errors
       }
     };
-  }, [usesNativeVideo, app.name, settings.appName, popupMessage]);
+  }, [usesNativeVideo, isAudio, app.name, settings.appName, popupMessage]);
 
   useEffect(() => {
     const handleFsChange = () => {
@@ -205,16 +231,74 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
                   <Play className="w-2.5 h-2.5 fill-emerald-300 text-emerald-300 shrink-0" />
                   <span>Protected Hidden Player</span>
                 </>
+              ) : isAudio ? (
+                <>
+                  <Headphones className="w-2.5 h-2.5 text-emerald-300 shrink-0" />
+                  <span>Protected Audio Player</span>
+                </>
+              ) : isImage ? (
+                <>
+                  <ImageIcon className="w-2.5 h-2.5 text-emerald-300 shrink-0" />
+                  <span>Protected Notes Viewer</span>
+                </>
+              ) : isPdf ? (
+                <>
+                  <FileText className="w-2.5 h-2.5 text-emerald-300 shrink-0" />
+                  <span>Protected PDF Viewer</span>
+                </>
               ) : (
-                <span>
-                  {useProxy ? 'Fast Hidden Proxy' : 'Fast Hidden View'}
-                </span>
+                <span>{useProxy ? 'Fast Hidden Proxy' : 'Fast Hidden View'}</span>
               )}
             </p>
           </div>
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {isImage && (
+            <button
+              type="button"
+              onClick={() => setImgZoomed((z) => !z)}
+              aria-label={imgZoomed ? 'Zoom out' : 'Zoom in'}
+              title={imgZoomed ? 'Fit image' : 'Zoom in'}
+              className="min-w-[38px] min-h-[38px] rounded-xl bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/35 text-amber-100 flex items-center justify-center cursor-pointer"
+            >
+              {imgZoomed ? (
+                <ZoomOut className="w-4 h-4" />
+              ) : (
+                <ZoomIn className="w-4 h-4" />
+              )}
+            </button>
+          )}
+          {isPdf && media.altSrc && (
+            <button
+              type="button"
+              onClick={() => {
+                setUseAltPdf((p) => !p);
+                setReloadKey((k) => k + 1);
+              }}
+              aria-label="Switch PDF viewer"
+              title="Switch PDF viewer"
+              className="min-h-[38px] px-2.5 rounded-xl bg-sky-500/18 hover:bg-sky-500/30 border border-sky-400/35 text-sky-100 text-[11px] font-bold flex items-center gap-1 whitespace-nowrap cursor-pointer"
+            >
+              <FileText className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">{useAltPdf ? 'Native' : 'Alt PDF'}</span>
+            </button>
+          )}
+          {canUseProxy && (
+            <button
+              type="button"
+              onClick={() => {
+                setProxyOverride(!useProxy);
+                setReloadKey((k) => k + 1);
+              }}
+              aria-label={useProxy ? 'Switch to Direct Hidden mode' : 'Switch to Hidden Proxy mode'}
+              title={useProxy ? 'Switch to Direct Hidden' : 'Switch to Hidden Proxy'}
+              className="min-h-[38px] px-2.5 rounded-xl bg-sky-500/18 hover:bg-sky-500/30 border border-sky-400/35 text-sky-100 text-[11px] font-bold flex items-center gap-1 whitespace-nowrap cursor-pointer"
+            >
+              <Layers className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">{useProxy ? 'Proxy' : 'Direct'}</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setReloadKey((k) => k + 1)}
@@ -249,7 +333,7 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
         </div>
       </div>
 
-      {/* Pinned Khatu Shyam Learning Brand Popup Bar — stays on top during video & page playback */}
+      {/* Pinned Khatu Shyam Learning Brand Popup Bar + Official Admin Telegram Join CTA */}
       <div
         role="status"
         className="shrink-0 z-20 bg-gradient-to-r from-[#07192d] via-[#0b2722] to-[#1a1632] border-b border-amber-400/45 px-3 py-2 shadow-[0_6px_22px_-8px_rgba(245,158,11,0.4)] relative overflow-hidden"
@@ -282,9 +366,16 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
             </div>
           </div>
 
-          <span className="shrink-0 px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/45 text-[10px] font-extrabold tracking-wider text-amber-200 uppercase whitespace-nowrap">
-            {isVideoLike ? 'Playing' : 'Official'}
-          </span>
+          <a
+            href={adminTelegramUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label={`Join ${settings.appName} Telegram`}
+            className="shrink-0 min-h-[32px] px-2.5 sm:px-3 rounded-full bg-gradient-to-r from-sky-500 to-cyan-500 hover:from-sky-400 hover:to-cyan-400 text-white text-[10px] sm:text-[11px] font-extrabold tracking-wider uppercase flex items-center gap-1.5 whitespace-nowrap shadow-[0_2px_10px_rgba(14,165,233,0.45)] transition-colors"
+          >
+            <Send className="w-3 h-3 shrink-0" />
+            <span>Join Telegram</span>
+          </a>
         </div>
 
         {/* Non-blocking thin loading progress line so content displays instantly */}
@@ -297,11 +388,62 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
 
       {/* Player / Hidden Web Viewport — renders immediately without blocking dark veil */}
       <div
-        className={`flex-1 relative overflow-hidden ${
-          isVideoLike ? 'bg-black' : 'bg-white'
-        }`}
+        className={`flex-1 relative ${
+          isImage ? 'overflow-auto bg-[#040710]' : 'overflow-hidden'
+        } ${isVideoLike || isAudio ? 'bg-[#040710]' : isImage ? '' : 'bg-white'}`}
       >
-        {usesNativeVideo ? (
+        {isImage ? (
+          <div className="min-h-full w-full flex items-center justify-center p-2 sm:p-4">
+            <img
+              key={reloadKey}
+              src={media.src}
+              alt={app.name}
+              referrerPolicy="no-referrer"
+              onLoad={() => setLoading(false)}
+              onError={() => {
+                setLoading(false);
+                setVideoError(true);
+              }}
+              onClick={() => setImgZoomed((z) => !z)}
+              className={`rounded-lg transition-all cursor-zoom-in ${
+                imgZoomed
+                  ? 'max-w-none w-[180%] sm:w-[150%] cursor-zoom-out'
+                  : 'max-w-full max-h-full object-contain'
+              }`}
+            />
+          </div>
+        ) : isAudio ? (
+          <div className="w-full h-full flex flex-col items-center justify-center gap-5 px-6 text-center bg-[radial-gradient(circle_at_center,rgba(245,158,11,0.14),transparent_65%)]">
+            <div className="w-36 h-36 sm:w-44 sm:h-44 rounded-3xl overflow-hidden ring-2 ring-amber-400/65 shadow-[0_12px_40px_-10px_rgba(245,158,11,0.45)]">
+              <img
+                src={brandLogo}
+                alt={settings.appName}
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-cover"
+              />
+            </div>
+            <div>
+              <h3 className="font-display text-lg font-extrabold text-white uppercase">
+                {app.name}
+              </h3>
+              <p className="text-xs text-amber-200/80 mt-0.5">{settings.appName}</p>
+            </div>
+            <audio
+              key={reloadKey}
+              src={media.src}
+              controls
+              autoPlay
+              preload="auto"
+              controlsList="nodownload"
+              onCanPlay={() => setLoading(false)}
+              onError={() => {
+                setLoading(false);
+                setVideoError(true);
+              }}
+              className="w-full max-w-md"
+            />
+          </div>
+        ) : usesNativeVideo ? (
           videoError ? (
             <div className="w-full h-full flex flex-col items-center justify-center gap-3 px-6 text-center bg-[#040710]">
               <p className="text-sm font-semibold text-amber-100">
@@ -337,7 +479,7 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
           )
         ) : (
           <iframe
-            key={`${reloadKey}-${useProxy ? 'proxy' : 'direct'}`}
+            key={`${reloadKey}-${useProxy ? 'proxy' : 'direct'}-${useAltPdf ? 'alt' : 'std'}`}
             src={effectiveSrc}
             title={app.name}
             loading="eager"

@@ -36,7 +36,10 @@ function mergeState(raw?: Partial<EduNovaState> | null): EduNovaState {
   if (mergedSettings.appName === 'EduNova') {
     mergedSettings.appName = DEFAULT_SETTINGS.appName;
   }
-  if (mergedSettings.popupText.startsWith('EduNova Official Study Portal')) {
+  if (
+    mergedSettings.popupText.startsWith('EduNova Official Study Portal') ||
+    mergedSettings.popupText.includes('Enter Access Code to Continue')
+  ) {
     mergedSettings.popupText = DEFAULT_SETTINGS.popupText;
   }
   if (mergedSettings.ownerName === 'Ramdev EduNova') {

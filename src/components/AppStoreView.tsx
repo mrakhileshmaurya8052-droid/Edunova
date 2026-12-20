@@ -18,7 +18,6 @@ import {usePWAInstall} from '../hooks/usePWAInstall';
 import {AppItem, EduNovaSettings, StoreTab} from '../types';
 import {normalizeTelegramUrl} from '../utils/image';
 import {AppLogoMark} from './AppLogoMark';
-import {TopCheckPopup} from './TopCheckPopup';
 
 interface AppStoreViewProps {
   settings: EduNovaSettings;
@@ -37,7 +36,6 @@ export const AppStoreView: React.FC<AppStoreViewProps> = ({
   const [activeTab, setActiveTab] = useState<StoreTab>('home');
   const [query, setQuery] = useState('');
   const [slideIndex, setSlideIndex] = useState(0);
-  const [showPopup, setShowPopup] = useState(true);
 
   const slides = useMemo(
     () => [
@@ -82,10 +80,10 @@ export const AppStoreView: React.FC<AppStoreViewProps> = ({
       {/* Top Sticky App Bar + Search matching attached screenshot */}
       <header className="sticky top-0 z-30 bg-[#060a16]/92 backdrop-blur-lg nova-header-divider">
         <div className="w-full max-w-6xl mx-auto px-3.5 sm:px-6 pt-3 pb-3.5 space-y-3">
-          {/* Row 1: Logo + Wordmark + LIVE / Download / Admin */}
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
-              <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-[#050d24] ring-1 ring-amber-400/65 shadow-[0_4px_16px_rgba(245,158,11,0.3)] overflow-hidden shrink-0">
+          {/* Row 1: Logo + Wordmark + App / LIVE */}
+          <div className="flex items-center justify-between gap-2 sm:gap-3">
+            <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+              <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-xl bg-[#050d24] ring-1 ring-amber-400/65 shadow-[0_4px_16px_rgba(245,158,11,0.3)] overflow-hidden shrink-0">
                 <img
                   src={settings.storeLogoDataUrl || GENERATED_ASSETS.logoMark}
                   alt={settings.appName}
@@ -93,19 +91,19 @@ export const AppStoreView: React.FC<AppStoreViewProps> = ({
                   className="w-full h-full object-cover"
                 />
               </div>
-              <h1 className="font-display text-[16px] sm:text-2xl font-extrabold tracking-wide sm:tracking-wider leading-tight text-white uppercase truncate">
+              <h1 className="font-display text-[12px] min-[400px]:text-[14px] sm:text-2xl font-extrabold tracking-normal sm:tracking-wider leading-tight text-white uppercase truncate">
                 {settings.appName}
               </h1>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
               {!isInstalled && (
                 <button
                   type="button"
                   onClick={onOpenDownload}
                   title="Install Android App"
                   aria-label="Install Android App"
-                  className="min-h-[36px] px-2.5 sm:px-3 rounded-full border border-sky-400/45 bg-sky-500/12 hover:bg-sky-500/24 text-sky-200 text-xs font-bold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="min-h-[34px] sm:min-h-[36px] px-2 sm:px-3 rounded-full border border-sky-400/45 bg-sky-500/12 hover:bg-sky-500/24 text-sky-200 text-[11px] sm:text-xs font-bold flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Download className="w-3.5 h-3.5" />
                   <span className="hidden sm:inline">Install App</span>
@@ -113,7 +111,7 @@ export const AppStoreView: React.FC<AppStoreViewProps> = ({
                 </button>
               )}
               <div
-                className="h-9 px-3 rounded-full border border-emerald-500/60 bg-emerald-950/60 flex items-center gap-2 text-emerald-300 text-xs font-extrabold tracking-wider uppercase whitespace-nowrap"
+                className="h-[34px] sm:h-9 px-2.5 sm:px-3 rounded-full border border-emerald-500/60 bg-emerald-950/60 flex items-center gap-1.5 text-emerald-300 text-[11px] sm:text-xs font-extrabold tracking-wider uppercase whitespace-nowrap"
                 aria-label="Store status: Live"
               >
                 <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_#34d399]" />
@@ -157,15 +155,6 @@ export const AppStoreView: React.FC<AppStoreViewProps> = ({
       </header>
 
       <main className="w-full max-w-6xl mx-auto px-3.5 sm:px-6 pt-3.5 space-y-4 sm:space-y-5">
-        {activeTab === 'home' && showPopup && settings.popupText.trim() && (
-          <div className="-mx-3 sm:-mx-4 -mt-3">
-            <TopCheckPopup
-              message={settings.popupText}
-              showCheckmark={settings.showPopupCheckmark}
-              onDismiss={() => setShowPopup(false)}
-            />
-          </div>
-        )}
         {activeTab === 'home' && (
           <>
             {/* Hero Banner Slider matching attached screenshot */}

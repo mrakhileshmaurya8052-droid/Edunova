@@ -10,7 +10,7 @@ export const GENERATED_ASSETS = {
 export const DEFAULT_SETTINGS: EduNovaSettings = {
   appName: 'Khatu Shyam Learning',
   popupText:
-    'Khatu Shyam Learning Official Study Portal Verified — Enter Access Code to Continue',
+    'Khatu Shyam Learning Official Study Portal Verified — Daily Batches & Notes',
   showPopupCheckmark: true,
   accessCode: 'Ramdev123',
   adminCode: 'Ramdev123@',

@@ -1,0 +1,377 @@
+/**
+ * Vercel Serverless Hidden Proxy Endpoint for Khatu Shyam Learning.
+ *
+ * Security model:
+ *  - Looks up target URLs STRICTLY by `appId` from the app's own Redis/KV store
+ *    (never accepts arbitrary `?url=` parameters from callers).
+ *  - Validates every target URL and redirect hop against http/https schemes and
+ *    blocks loopback, private, link-local, and metadata IP ranges via DNS lookup.
+ *  - Strips upstream framing/cookie headers, injects safe `<base href>`, and sets
+ *    `frame-ancestors 'self'` so only this app can embed the response.
+ *  - Paired with a sandboxed iframe WITHOUT `allow-same-origin` on the client so
+ *    third-party scripts cannot access this app's localStorage or APIs.
+ */
+import dns from 'node:dns/promises';
+import net from 'node:net';
+
+const STATE_KEY = 'edunova_cloud_state_v1';
+const MAX_REDIRECTS = 3;
+const MAX_BYTES = 4 * 1024 * 1024; // 4 MB cap (under Vercel 4.5 MB limit)
+const FETCH_TIMEOUT_MS = 12000;
+
+interface ReqLike {
+  method?: string;
+  query?: Record<string, string | string[] | undefined>;
+  url?: string;
+}
+
+interface ResLike {
+  status: (code: number) => ResLike;
+  json: (payload: unknown) => void;
+  send: (body: Buffer | string) => void;
+  setHeader: (name: string, value: string) => void;
+}
+
+interface StoredApp {
+  id?: string;
+  url?: string;
+  useProxy?: boolean;
+}
+
+interface StoredState {
+  apps?: StoredApp[];
+}
+
+function getRedisConfig(): {url: string; token: string} | null {
+  const url =
+    process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '';
+  const token =
+    process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '';
+  if (!url || !token) return null;
+  return {url: url.replace(/\/+$/, ''), token};
+}
+
+function safeParseState(raw: unknown): StoredState | null {
+  if (!raw) return null;
+  let current: unknown = raw;
+  for (let i = 0; i < 3; i++) {
+    if (typeof current === 'string') {
+      current = JSON.parse(current);
+    } else {
+      break;
+    }
+  }
+  if (!current || typeof current !== 'object' || Array.isArray(current)) {
+    return null;
+  }
+  return current as StoredState;
+}
+
+async function lookupAppUrl(
+  config: {url: string; token: string},
+  appId: string
+): Promise<string | null> {
+  const resp = await fetch(config.url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${config.token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(['GET', STATE_KEY]),
+  });
+  if (!resp.ok) return null;
+  const data = (await resp.json()) as {result?: unknown; error?: string};
+  if (data.error || !data.result) return null;
+  const state = safeParseState(data.result);
+  const apps = Array.isArray(state?.apps) ? state.apps : [];
+  const found = apps.find((a) => a && a.id === appId);
+  if (!found || typeof found.url !== 'string') return null;
+  return found.url.trim();
+}
+
+function normalizeHttpUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^(javascript|data|vbscript|file):/i.test(trimmed)) return null;
+  const withScheme = /^https?:\/\//i.test(trimmed)
+    ? trimmed
+    : `https://${trimmed}`;
+  try {
+    const parsed = new URL(withScheme);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    if (parsed.username || parsed.password) {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function isBlockedIpv4(ip: string): boolean {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true; // link-local & cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
+  if (a === 192 && b === 168) return true; // RFC1918
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  if (a >= 224) return true; // multicast / reserved
+  return false;
+}
+
+function isBlockedIpv6(ip: string): boolean {
+  const lower = ip.toLowerCase();
+  if (lower === '::' || lower === '::1') return true;
+  if (lower.startsWith('fc') || lower.startsWith('fd')) return true; // ULA
+  if (
+    lower.startsWith('fe8') ||
+    lower.startsWith('fe9') ||
+    lower.startsWith('fea') ||
+    lower.startsWith('feb')
+  ) {
+    return true; // link-local
+  }
+  if (lower.startsWith('::ffff:')) {
+    const mapped = lower.slice(7);
+    if (net.isIPv4(mapped)) return isBlockedIpv4(mapped);
+    return true;
+  }
+  return false;
+}
+
+function isBlockedIp(ip: string): boolean {
+  const kind = net.isIP(ip);
+  if (kind === 4) return isBlockedIpv4(ip);
+  if (kind === 6) return isBlockedIpv6(ip);
+  return true;
+}
+
+async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
+  const normalized = normalizeHttpUrl(rawUrl);
+  if (!normalized) {
+    throw new Error('Blocked URL scheme');
+  }
+  const parsed = new URL(normalized);
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
+    throw new Error('Blocked local host');
+  }
+
+  if (net.isIP(host)) {
+    if (isBlockedIp(host)) throw new Error('Blocked private IP');
+    return parsed;
+  }
+
+  const records = await dns.lookup(host, {all: true, verbatim: true});
+  if (!records.length) {
+    throw new Error('Host lookup failed');
+  }
+  for (const rec of records) {
+    if (isBlockedIp(rec.address)) {
+      throw new Error('Blocked private destination');
+    }
+  }
+  return parsed;
+}
+
+async function fetchWithSafeRedirects(initialUrl: string): Promise<{
+  response: Response;
+  finalUrl: URL;
+}> {
+  let currentUrl = initialUrl;
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const parsed = await assertSafePublicUrl(currentUrl);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+
+    try {
+      const response = await fetch(parsed.toString(), {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
+          Accept:
+            'text/html,application/xhtml+xml,application/pdf,text/plain;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-IN,en;q=0.9',
+        },
+      });
+
+      if (response.status >= 300 && response.status < 400) {
+        const loc = response.headers.get('location');
+        if (!loc || hop === MAX_REDIRECTS) {
+          throw new Error('Too many redirects');
+        }
+        currentUrl = new URL(loc, parsed).toString();
+        continue;
+      }
+
+      return {response, finalUrl: parsed};
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  throw new Error('Redirect limit reached');
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function injectBaseTag(html: string, finalUrl: URL): string {
+  const safeBase = escapeHtmlAttr(finalUrl.toString());
+  const injection = `<base href="${safeBase}" /><meta name="referrer" content="no-referrer" />`;
+
+  // Strip upstream frame-busting CSP meta tags when present
+  const cleaned = html.replace(
+    /<meta[^>]+http-equiv=["']?content-security-policy["']?[^>]*>/gi,
+    ''
+  );
+
+  if (/<head[^>]*>/i.test(cleaned)) {
+    return cleaned.replace(/<head[^>]*>/i, (match) => `${match}${injection}`);
+  }
+  if (/<html[^>]*>/i.test(cleaned)) {
+    return cleaned.replace(
+      /<html[^>]*>/i,
+      (match) => `${match}<head>${injection}</head>`
+    );
+  }
+  return `<!doctype html><html><head>${injection}</head><body>${cleaned}</body></html>`;
+}
+
+function getQueryParam(req: ReqLike, key: string): string {
+  const fromQuery = req.query?.[key];
+  if (typeof fromQuery === 'string') return fromQuery.trim();
+  if (Array.isArray(fromQuery) && typeof fromQuery[0] === 'string') {
+    return fromQuery[0].trim();
+  }
+  if (req.url) {
+    try {
+      const parsed = new URL(req.url, 'http://localhost');
+      return (parsed.searchParams.get(key) ?? '').trim();
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+function applySecurityHeaders(res: ResLike) {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Content-Security-Policy', "frame-ancestors 'self'");
+}
+
+export default async function handler(req: ReqLike, res: ResLike) {
+  applySecurityHeaders(res);
+
+  if (req.method !== 'GET') {
+    res.status(405).json({error: 'Method not allowed'});
+    return;
+  }
+
+  const appId = getQueryParam(req, 'id');
+  const checkOnly = getQueryParam(req, 'check') === '1';
+
+  if (!appId || !/^[a-zA-Z0-9_-]{1,80}$/.test(appId)) {
+    res.status(400).json({available: false, error: 'Invalid app id'});
+    return;
+  }
+
+  const config = getRedisConfig();
+  if (!config) {
+    if (checkOnly) {
+      res.status(200).json({available: false, reason: 'store_not_configured'});
+      return;
+    }
+    res.status(503).json({available: false, error: 'Proxy storage not configured'});
+    return;
+  }
+
+  try {
+    const targetUrl = await lookupAppUrl(config, appId);
+    if (!targetUrl) {
+      if (checkOnly) {
+        res.status(200).json({available: false, reason: 'app_not_found'});
+        return;
+      }
+      res.status(404).json({available: false, error: 'App not found'});
+      return;
+    }
+
+    await assertSafePublicUrl(targetUrl);
+
+    if (checkOnly) {
+      res.status(200).json({available: true, mode: 'proxy'});
+      return;
+    }
+
+    const {response, finalUrl} = await fetchWithSafeRedirects(targetUrl);
+    const contentType = (
+      response.headers.get('content-type') || 'application/octet-stream'
+    ).toLowerCase();
+
+    const contentLength = Number(response.headers.get('content-length') || '0');
+    if (contentLength > MAX_BYTES) {
+      res.status(413).json({error: 'Target content too large for proxy'});
+      return;
+    }
+
+    const arrayBuf = await response.arrayBuffer();
+    if (arrayBuf.byteLength > MAX_BYTES) {
+      res.status(413).json({error: 'Target content too large for proxy'});
+      return;
+    }
+
+    const isHtml =
+      contentType.includes('text/html') ||
+      contentType.includes('application/xhtml+xml');
+
+    if (isHtml) {
+      const rawHtml = new TextDecoder('utf-8').decode(arrayBuf);
+      const rewritten = injectBaseTag(rawHtml, finalUrl);
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.status(response.status >= 400 ? response.status : 200).send(rewritten);
+      return;
+    }
+
+    if (
+      contentType.startsWith('text/plain') ||
+      contentType.startsWith('application/pdf') ||
+      contentType.startsWith('image/') ||
+      contentType.startsWith('audio/') ||
+      contentType.startsWith('video/')
+    ) {
+      res.setHeader('Content-Type', contentType);
+      res
+        .status(response.status >= 400 ? response.status : 200)
+        .send(Buffer.from(arrayBuf));
+      return;
+    }
+
+    res.status(415).json({error: 'Unsupported content type for hidden proxy'});
+  } catch (err) {
+    if (checkOnly) {
+      res.status(200).json({available: false, reason: 'blocked_or_unreachable'});
+      return;
+    }
+    const msg = err instanceof Error ? err.message : 'Unable to load content';
+    res.status(502).json({error: msg});
+  }
+}

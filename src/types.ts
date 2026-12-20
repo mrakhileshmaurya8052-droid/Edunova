@@ -11,6 +11,7 @@ export interface AppItem {
   name: string;
   url: string;
   openType: OpenType;
+  useProxy?: boolean;
   badgeText: string;
   iconKey: string;
   logoDataUrl?: string;

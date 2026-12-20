@@ -1,15 +1,11 @@
 import React, {useEffect, useState} from 'react';
-import {AccessGateView} from './components/AccessGateView';
 import {AdminPanel} from './components/AdminPanel';
 import {AppStoreView} from './components/AppStoreView';
 import {DownloadModal} from './components/DownloadModal';
-import {PaymentView} from './components/PaymentView';
-import {PendingApprovalView} from './components/PendingApprovalView';
-import {StatusCheckModal} from './components/StatusCheckModal';
 import {WebViewModal} from './components/WebViewModal';
+import {usePWAInstall} from './hooks/usePWAInstall';
 import {useEduNovaStore} from './store/useEduNovaStore';
-import {AppItem, UserFlowStep} from './types';
-import {normalizeUrl} from './utils/image';
+import {AppItem} from './types';
 
 function isAdminRoute(): boolean {
   if (typeof window === 'undefined') return false;
@@ -24,15 +20,9 @@ export default function App() {
     settings,
     apps,
     submissions,
-    session,
-    currentSubmission,
     storageWarning,
     syncMode,
-    unlockAccess,
-    submitPayment,
     manualApproveByPhone,
-    resetSubmission,
-    selectSubmission,
     updateSubmissionStatus,
     deleteSubmission,
     updateSettings,
@@ -41,14 +31,13 @@ export default function App() {
     deleteApp,
     resetAppsToDefault,
     refreshFromStorage,
-    getFreshSubmissions,
     exportBackupJson,
     importBackupJson,
   } = useEduNovaStore();
 
+  const {isInstallable, install} = usePWAInstall();
   const [onAdminRoute, setOnAdminRoute] = useState<boolean>(() => isAdminRoute());
   const [showDownload, setShowDownload] = useState(false);
-  const [showStatusModal, setShowStatusModal] = useState(false);
   const [activeWebViewApp, setActiveWebViewApp] = useState<AppItem | null>(null);
 
   useEffect(() => {
@@ -100,67 +89,30 @@ export default function App() {
     );
   }
 
-  // Determine the user's current screen step
-  let step: UserFlowStep = 'access';
-  if (session.accessUnlocked) {
-    if (!currentSubmission) {
-      step = 'payment';
-    } else if (currentSubmission.status === 'approved') {
-      step = 'store';
-    } else {
-      step = 'pending';
-    }
-  }
-
   const handleOpenApp = (app: AppItem) => {
-    if (app.openType === 'webview') {
-      setActiveWebViewApp(app);
+    // Always open every link inside the hidden in-app player with the pinned brand popup
+    setActiveWebViewApp(app);
+  };
+
+  const handleDownloadClick = () => {
+    const hasCustomApk = Boolean(settings.webDownloadUrl && settings.webDownloadUrl.trim());
+    if (isInstallable && !hasCustomApk) {
+      void install().then((installed) => {
+        if (!installed) setShowDownload(true);
+      });
       return;
     }
-    const target = normalizeUrl(app.url);
-    const link = document.createElement('a');
-    link.href = target;
-    link.target = '_blank';
-    link.rel = 'noopener noreferrer';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    setShowDownload(true);
   };
 
   return (
     <>
-      {step === 'access' && (
-        <AccessGateView
-          settings={settings}
-          onUnlock={unlockAccess}
-          onOpenDownload={() => setShowDownload(true)}
-          onCheckStatus={() => setShowStatusModal(true)}
-        />
-      )}
-
-      {step === 'payment' && (
-        <PaymentView
-          settings={settings}
-          onSubmit={submitPayment}
-        />
-      )}
-
-      {step === 'pending' && currentSubmission && (
-        <PendingApprovalView
-          settings={settings}
-          submission={currentSubmission}
-          onRefresh={refreshFromStorage}
-          onResubmit={resetSubmission}
-        />
-      )}
-
-      {step === 'store' && (
-        <AppStoreView
-          settings={settings}
-          apps={apps}
-          onOpenApp={handleOpenApp}
-        />
-      )}
+      <AppStoreView
+        settings={settings}
+        apps={apps}
+        onOpenApp={handleOpenApp}
+        onOpenDownload={handleDownloadClick}
+      />
 
       {storageWarning && (
         <div
@@ -174,6 +126,7 @@ export default function App() {
       {activeWebViewApp && (
         <WebViewModal
           app={activeWebViewApp}
+          settings={settings}
           onClose={() => setActiveWebViewApp(null)}
         />
       )}
@@ -182,15 +135,6 @@ export default function App() {
         <DownloadModal
           settings={settings}
           onClose={() => setShowDownload(false)}
-        />
-      )}
-
-      {showStatusModal && (
-        <StatusCheckModal
-          currentSubmission={currentSubmission}
-          getFreshSubmissions={getFreshSubmissions}
-          onSelectSubmission={(sub) => selectSubmission(sub.id)}
-          onClose={() => setShowStatusModal(false)}
         />
       )}
     </>

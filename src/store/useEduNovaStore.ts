@@ -51,7 +51,10 @@ function mergeState(raw?: Partial<EduNovaState> | null): EduNovaState {
   }
   return {
     settings: mergedSettings,
-    apps: Array.isArray(raw.apps) && raw.apps.length > 0 ? raw.apps : DEFAULT_APPS,
+    apps:
+      Array.isArray(raw.apps) && raw.apps.length > 0
+        ? raw.apps.map((app) => ({...app, openType: 'webview' as const}))
+        : DEFAULT_APPS,
     submissions: Array.isArray(raw.submissions) ? raw.submissions : [],
   };
 }

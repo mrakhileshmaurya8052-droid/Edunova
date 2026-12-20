@@ -62,16 +62,18 @@ export function readAndCompressImage(
   });
 }
 
+const UNSAFE_SCHEME = /^(javascript|data|vbscript|file):/i;
+
 export function normalizeUrl(raw: string): string {
   const trimmed = raw.trim();
-  if (!trimmed) return '#';
+  if (!trimmed || UNSAFE_SCHEME.test(trimmed)) return '#';
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
   return `https://${trimmed}`;
 }
 
 export function normalizeTelegramUrl(raw: string): string {
   const trimmed = raw.trim();
-  if (!trimmed) return '#';
+  if (!trimmed || UNSAFE_SCHEME.test(trimmed)) return '#';
   if (trimmed.startsWith('@')) {
     return `https://t.me/${trimmed.slice(1).replace(/^\/+/, '')}`;
   }

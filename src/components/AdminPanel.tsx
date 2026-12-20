@@ -4,7 +4,6 @@ import {
   CheckCircle2,
   Download,
   ExternalLink,
-  Globe,
   Image as ImageIcon,
   ImagePlus,
   Lock,
@@ -14,7 +13,6 @@ import {
   Save,
   Send,
   ShieldCheck,
-  Smartphone,
   Trash2,
   Upload,
   UserPlus,
@@ -27,7 +25,6 @@ import {
   AppItem,
   ApprovalStatus,
   EduNovaSettings,
-  OpenType,
   PaymentSubmission,
 } from '../types';
 import {
@@ -91,7 +88,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   // Add new app draft
   const [newAppName, setNewAppName] = useState('');
   const [newAppUrl, setNewAppUrl] = useState('');
-  const [newAppOpenType, setNewAppOpenType] = useState<OpenType>('browser');
   const [newAppLogo, setNewAppLogo] = useState<string | undefined>(undefined);
 
   // Settings form draft
@@ -210,14 +206,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     onAddApp({
       name: newAppName.trim().toUpperCase(),
       url: newAppUrl.trim(),
-      openType: newAppOpenType,
+      openType: 'webview',
+      useProxy: true,
       badgeText: 'VIP',
       iconKey: 'custom',
       logoDataUrl: newAppLogo,
     });
     setNewAppName('');
     setNewAppUrl('');
-    setNewAppOpenType('browser');
     setNewAppLogo(undefined);
     showToast('New app added to store.');
   };
@@ -594,17 +590,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     type="text"
                     value={newAppUrl}
                     onChange={(e) => setNewAppUrl(e.target.value)}
-                    placeholder="https://example.com"
+                    placeholder="Hidden link (Site, YouTube, Drive, MP4)"
                     className="h-11 rounded-xl bg-[#060914] border border-slate-700 px-3.5 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
                   />
-                  <select
-                    value={newAppOpenType}
-                    onChange={(e) => setNewAppOpenType(e.target.value as OpenType)}
-                    className="h-11 rounded-xl bg-[#060914] border border-slate-700 px-3 text-sm text-white focus:outline-none focus:border-sky-400"
-                  >
-                    <option value="browser">Open in Browser</option>
-                    <option value="webview">Open in WebView</option>
-                  </select>
+                  <div className="h-11 rounded-xl bg-emerald-950/50 border border-emerald-500/40 px-3 text-xs font-semibold text-emerald-200 flex items-center gap-2">
+                    <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+                    <span className="truncate">Always Hidden + Top Popup</span>
+                  </div>
                   <div className="flex gap-2">
                     <input
                       ref={newAppLogoInputRef}
@@ -636,6 +628,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     </button>
                   </div>
                 </div>
+                <p className="text-[11px] text-slate-300/80">
+                  Website links use the secure <strong>Hidden Proxy</strong> (/api/view) on Vercel so the real URL stays hidden even in the player frame. YouTube, Drive, Docs, PDFs, MP4, and HLS (.m3u8) streams play directly inside the hidden player with the {settings.appName} popup bar pinned on top.
+                </p>
               </form>
 
               {/* Edit Existing Apps */}
@@ -1133,14 +1128,14 @@ interface AppEditorRowProps {
 const AppEditorRow: React.FC<AppEditorRowProps> = ({app, onUpdate, onDelete}) => {
   const [name, setName] = useState(app.name);
   const [url, setUrl] = useState(app.url);
-  const [openType, setOpenType] = useState<OpenType>(app.openType);
+  const [useProxy, setUseProxy] = useState<boolean>(app.useProxy !== false);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setName(app.name);
     setUrl(app.url);
-    setOpenType(app.openType);
-  }, [app.name, app.url, app.openType]);
+    setUseProxy(app.useProxy !== false);
+  }, [app.name, app.url, app.useProxy]);
 
   return (
     <div className="nova-store-card rounded-2xl p-4 space-y-3">
@@ -1177,27 +1172,20 @@ const AppEditorRow: React.FC<AppEditorRowProps> = ({app, onUpdate, onDelete}) =>
       <div className="flex flex-wrap items-center gap-2">
         <button
           type="button"
-          onClick={() => setOpenType('browser')}
-          className={`flex-1 min-h-[38px] px-2.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${
-            openType === 'browser'
-              ? 'bg-sky-500/25 border border-sky-400/60 text-sky-200'
-              : 'bg-white/5 border border-white/10 text-slate-400'
+          onClick={() => setUseProxy((p) => !p)}
+          title={
+            useProxy
+              ? 'Server-side Hidden Proxy enabled on Vercel'
+              : 'Direct Hidden Embed (better for login portals)'
+          }
+          className={`flex-1 min-h-[38px] px-2.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+            useProxy
+              ? 'bg-emerald-950/55 border border-emerald-500/45 text-emerald-200'
+              : 'bg-sky-950/45 border border-sky-400/40 text-sky-200'
           }`}
         >
-          <Globe className="w-3.5 h-3.5" />
-          Browser
-        </button>
-        <button
-          type="button"
-          onClick={() => setOpenType('webview')}
-          className={`flex-1 min-h-[38px] px-2.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${
-            openType === 'webview'
-              ? 'bg-indigo-500/30 border border-indigo-400/60 text-indigo-200'
-              : 'bg-white/5 border border-white/10 text-slate-400'
-          }`}
-        >
-          <Smartphone className="w-3.5 h-3.5" />
-          WebView
+          <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+          {useProxy ? 'Hidden Proxy' : 'Direct Hidden'}
         </button>
 
         <input
@@ -1225,7 +1213,14 @@ const AppEditorRow: React.FC<AppEditorRowProps> = ({app, onUpdate, onDelete}) =>
 
         <button
           type="button"
-          onClick={() => onUpdate({name: name.trim().toUpperCase(), url: url.trim(), openType})}
+          onClick={() =>
+            onUpdate({
+              name: name.trim().toUpperCase(),
+              url: url.trim(),
+              openType: 'webview',
+              useProxy,
+            })
+          }
           className="min-h-[38px] px-3.5 rounded-lg nova-open-btn text-white text-xs font-bold uppercase cursor-pointer"
         >
           Save

@@ -4,6 +4,7 @@ import {
   AudioLines,
   Clock,
   Crown,
+  Download,
   ExternalLink,
   Globe,
   Home,
@@ -13,24 +14,30 @@ import {
   X,
 } from 'lucide-react';
 import {GENERATED_ASSETS, UPCOMING_APPS} from '../data/defaults';
+import {usePWAInstall} from '../hooks/usePWAInstall';
 import {AppItem, EduNovaSettings, StoreTab} from '../types';
 import {normalizeTelegramUrl} from '../utils/image';
 import {AppLogoMark} from './AppLogoMark';
+import {TopCheckPopup} from './TopCheckPopup';
 
 interface AppStoreViewProps {
   settings: EduNovaSettings;
   apps: AppItem[];
   onOpenApp: (app: AppItem) => void;
+  onOpenDownload: () => void;
 }
 
 export const AppStoreView: React.FC<AppStoreViewProps> = ({
   settings,
   apps,
   onOpenApp,
+  onOpenDownload,
 }) => {
+  const {isInstalled} = usePWAInstall();
   const [activeTab, setActiveTab] = useState<StoreTab>('home');
   const [query, setQuery] = useState('');
   const [slideIndex, setSlideIndex] = useState(0);
+  const [showPopup, setShowPopup] = useState(true);
 
   const slides = useMemo(
     () => [
@@ -92,6 +99,19 @@ export const AppStoreView: React.FC<AppStoreViewProps> = ({
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
+              {!isInstalled && (
+                <button
+                  type="button"
+                  onClick={onOpenDownload}
+                  title="Install Android App"
+                  aria-label="Install Android App"
+                  className="min-h-[36px] px-2.5 sm:px-3 rounded-full border border-sky-400/45 bg-sky-500/12 hover:bg-sky-500/24 text-sky-200 text-xs font-bold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Install App</span>
+                  <span className="sm:hidden">App</span>
+                </button>
+              )}
               <div
                 className="h-9 px-3 rounded-full border border-emerald-500/60 bg-emerald-950/60 flex items-center gap-2 text-emerald-300 text-xs font-extrabold tracking-wider uppercase whitespace-nowrap"
                 aria-label="Store status: Live"
@@ -136,7 +156,16 @@ export const AppStoreView: React.FC<AppStoreViewProps> = ({
         </div>
       </header>
 
-      <main className="w-full max-w-6xl mx-auto px-3.5 sm:px-6 pt-4 space-y-4 sm:space-y-5">
+      <main className="w-full max-w-6xl mx-auto px-3.5 sm:px-6 pt-3.5 space-y-4 sm:space-y-5">
+        {activeTab === 'home' && showPopup && settings.popupText.trim() && (
+          <div className="-mx-3 sm:-mx-4 -mt-3">
+            <TopCheckPopup
+              message={settings.popupText}
+              showCheckmark={settings.showPopupCheckmark}
+              onDismiss={() => setShowPopup(false)}
+            />
+          </div>
+        )}
         {activeTab === 'home' && (
           <>
             {/* Hero Banner Slider matching attached screenshot */}
@@ -251,7 +280,7 @@ export const AppStoreView: React.FC<AppStoreViewProps> = ({
                     </h3>
 
                     <p className="mt-1 text-[11px] text-amber-200/60 truncate w-full">
-                      {app.openType === 'webview' ? 'Protected In-App View' : 'Tap to Launch'}
+                      Protected Hidden View
                     </p>
 
                     <button

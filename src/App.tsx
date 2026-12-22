@@ -211,10 +211,14 @@ export default function App() {
         <KeyGateModal
           app={lockedApp}
           settings={settings}
-          onUnlocked={(expiresAt) => {
+          onUnlocked={(expiresAt, viaVip) => {
             const target = lockedApp;
             setLockedApp(null);
-            setUnlockNotice(`Access Unlocked! (${formatRemainingTime(expiresAt)})`);
+            setUnlockNotice(
+              viaVip
+                ? `VIP Key Verified! App Unlocked (${formatRemainingTime(expiresAt)})`
+                : `Access Unlocked! (${formatRemainingTime(expiresAt)})`
+            );
             window.setTimeout(() => setUnlockNotice(null), 4000);
             setActiveWebViewApp(target);
           }}

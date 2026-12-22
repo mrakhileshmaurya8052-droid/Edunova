@@ -3,6 +3,7 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  Crown,
   Download,
   ExternalLink,
   Image as ImageIcon,
@@ -801,6 +802,105 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       <option value="global">Global (Unlock All Apps)</option>
                       <option value="per-app">Per-App (Each App Separate)</option>
                     </select>
+                  </div>
+                </div>
+              </div>
+
+              {/* Direct VIP Key (No Key Generate Needed) */}
+              <div className="rounded-2xl border border-amber-400/55 bg-gradient-to-b from-[#231907] to-[#110f1b] p-4 sm:p-5 space-y-3.5 shadow-[0_12px_36px_-18px_rgba(245,158,11,0.5)]">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <h4 className="font-display text-sm sm:text-base font-bold text-amber-200 uppercase flex items-center gap-2">
+                      <Crown className="w-4 h-4 text-amber-400 fill-amber-400/30 shrink-0" />
+                      Direct VIP Key (No Key Generate Needed)
+                    </h4>
+                    <p className="text-xs text-amber-100/75 mt-1 leading-relaxed">
+                      Set a master VIP Key here. Students can paste it in the <span className="font-bold text-white">VIP Key</span> box right below the <span className="font-bold text-white">Get Key</span> button to open apps directly without generating a free key.
+                    </p>
+                  </div>
+                  <span
+                    className={`shrink-0 rounded-full px-3 py-1 text-[10px] font-extrabold uppercase tracking-wider border ${
+                      (draft.vipKey || '').trim()
+                        ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                        : 'bg-slate-800 border-slate-600 text-slate-300'
+                    }`}
+                  >
+                    {(draft.vipKey || '').trim() ? 'Active' : 'Not Set'}
+                  </span>
+                </div>
+
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="text"
+                    value={draft.vipKey || ''}
+                    onChange={(e) =>
+                      setDraft((d) => ({
+                        ...d,
+                        vipKey: e.target.value.toUpperCase().replace(/\s+/g, ''),
+                      }))
+                    }
+                    placeholder={`e.g. ${cleanPrefix(draft.keyPrefix)}-VIP-2026`}
+                    spellCheck={false}
+                    className="flex-1 min-w-0 h-11 rounded-xl bg-[#070a12] border border-amber-400/50 px-3.5 font-mono text-sm font-bold tracking-wider text-amber-200 placeholder:text-amber-200/35 focus:outline-none focus:border-amber-300"
+                  />
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const created = generateKeyCode(`${cleanPrefix(draft.keyPrefix)}V`);
+                        setDraft((d) => ({...d, vipKey: created}));
+                        showToast(`Generated VIP Key: ${created} — tap Save VIP Key.`);
+                      }}
+                      className="h-11 px-3 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Auto
+                    </button>
+                    {(draft.vipKey || '').trim() && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const k = normalizeKeyInput(draft.vipKey || '');
+                            void navigator.clipboard?.writeText(k);
+                            showToast(`VIP Key copied: ${k}`);
+                          }}
+                          className="h-11 px-3 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/45 text-amber-100 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                          Copy
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDraft((d) => ({...d, vipKey: ''}));
+                            showToast('VIP Key cleared — tap Save VIP Key to disable.');
+                          }}
+                          aria-label="Clear VIP Key"
+                          className="h-11 w-11 rounded-xl bg-rose-500/15 hover:bg-rose-500/30 text-rose-300 flex items-center justify-center cursor-pointer"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const cleanVip = normalizeKeyInput(draft.vipKey || '');
+                        const nextDraft = {...draft, vipKey: cleanVip};
+                        setDraft(nextDraft);
+                        onUpdateSettings({vipKey: cleanVip});
+                        showToast(
+                          cleanVip
+                            ? `VIP Key saved: ${cleanVip}`
+                            : 'VIP Key disabled.'
+                        );
+                      }}
+                      className="h-11 px-4 rounded-xl bg-gradient-to-b from-amber-400 to-amber-600 hover:from-amber-300 hover:to-amber-500 text-[#1b1102] text-xs font-extrabold uppercase tracking-wider flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      Save VIP Key
+                    </button>
                   </div>
                 </div>
               </div>

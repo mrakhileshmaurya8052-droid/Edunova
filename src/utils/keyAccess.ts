@@ -56,9 +56,20 @@ export function parseValidKeys(raw: string): string[] {
   );
 }
 
+export function isValidVipKey(
+  input: string,
+  settings: EduNovaSettings
+): boolean {
+  const candidate = normalizeKeyInput(input);
+  const configuredVip = normalizeKeyInput(settings.vipKey || '');
+  if (!candidate || !configuredVip) return false;
+  return candidate === configuredVip;
+}
+
 export function isValidKey(input: string, settings: EduNovaSettings): boolean {
   const candidate = normalizeKeyInput(input);
   if (!candidate) return false;
+  if (isValidVipKey(candidate, settings)) return true;
   const validList = parseValidKeys(settings.keyValidCodes || '');
   if (validList.includes(candidate)) return true;
   // Also allow legacy student accessCode as a fallback master key if set

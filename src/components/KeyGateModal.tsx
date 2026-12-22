@@ -2,6 +2,7 @@ import React, {useState} from 'react';
 import {
   Check,
   CheckCircle2,
+  Crown,
   ExternalLink,
   KeyRound,
   Lock,
@@ -15,6 +16,7 @@ import {normalizeUrl} from '../utils/image';
 import {
   cleanPrefix,
   isValidKey,
+  isValidVipKey,
   savePendingAppId,
   saveUnlock,
 } from '../utils/keyAccess';
@@ -22,7 +24,7 @@ import {
 interface KeyGateModalProps {
   app: AppItem;
   settings: EduNovaSettings;
-  onUnlocked: (expiresAt: number) => void;
+  onUnlocked: (expiresAt: number, viaVip?: boolean) => void;
   onWatchTutorial: (tutorialUrl: string) => void;
   onClose: () => void;
 }
@@ -35,6 +37,7 @@ export const KeyGateModal: React.FC<KeyGateModalProps> = ({
   onClose,
 }) => {
   const [keyInput, setKeyInput] = useState('');
+  const [vipKeyInput, setVipKeyInput] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [hint, setHint] = useState<string | null>(null);
 
@@ -42,6 +45,7 @@ export const KeyGateModal: React.FC<KeyGateModalProps> = ({
   const prefix = cleanPrefix(settings.keyPrefix || 'KSL');
   const vipGeneratorUrl = (app.keyUrl || settings.keyGeneratorUrl || '').trim();
   const tutorialUrl = (settings.keyTutorialUrl || '').trim();
+  const hasConfiguredVipKey = Boolean((settings.vipKey || '').trim());
 
   const handleOpenVipLink = () => {
     setError(null);
@@ -80,6 +84,26 @@ export const KeyGateModal: React.FC<KeyGateModalProps> = ({
     onWatchTutorial(tutorialUrl);
   };
 
+  const handleVipUnlock = (e: React.FormEvent) => {
+    e.preventDefault();
+    setHint(null);
+    if (!hasConfiguredVipKey) {
+      setError('VIP Key abhi Admin Panel me set nahi ki gayi hai.');
+      return;
+    }
+    if (!vipKeyInput.trim()) {
+      setError('Please enter your VIP Key first.');
+      return;
+    }
+    if (!isValidVipKey(vipKeyInput, settings)) {
+      setError('Invalid VIP Key! Please check with Admin and try again.');
+      return;
+    }
+    setError(null);
+    const expiresAt = saveUnlock('global', Math.max(hours, 48), app.id);
+    onUnlocked(expiresAt, true);
+  };
+
   const handleManualUnlock = (e: React.FormEvent) => {
     e.preventDefault();
     setHint(null);
@@ -92,13 +116,18 @@ export const KeyGateModal: React.FC<KeyGateModalProps> = ({
       return;
     }
     setError(null);
-    const expiresAt = saveUnlock(settings.keyScope || 'global', hours, app.id);
-    onUnlocked(expiresAt);
+    const viaVip = isValidVipKey(keyInput, settings);
+    const expiresAt = saveUnlock(
+      viaVip ? 'global' : settings.keyScope || 'global',
+      viaVip ? Math.max(hours, 48) : hours,
+      app.id
+    );
+    onUnlocked(expiresAt, viaVip);
   };
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-[#04060e]/92 backdrop-blur-md overflow-y-auto flex items-center justify-center p-3 sm:p-5"
+      className="fixed inset-0 z-50 bg-[#04060e]/92 backdrop-blur-md overflow-y-auto flex items-start sm:items-center justify-center p-3 sm:p-5"
       role="dialog"
       aria-modal="true"
       aria-label={`Unlock ${app.name}`}
@@ -203,6 +232,52 @@ export const KeyGateModal: React.FC<KeyGateModalProps> = ({
           <Rocket className="w-4.5 h-4.5 shrink-0" />
           <span>Unlock {hours}-Hour Free Key</span>
         </button>
+
+        {/* Direct VIP Key Column (Directly below Get Key button) */}
+        <form
+          onSubmit={handleVipUnlock}
+          className="mt-3.5 rounded-2xl border border-amber-400/55 bg-gradient-to-b from-[#231907]/95 via-[#18120a]/95 to-[#12101a]/95 shadow-[0_10px_30px_-14px_rgba(245,158,11,0.45)] p-3.5 text-left"
+        >
+          <div className="flex items-center justify-between gap-2 mb-2.5">
+            <label
+              htmlFor="ksl-vip-key-input"
+              className="flex items-center gap-1.5 text-[11px] font-extrabold tracking-wider text-amber-300 uppercase"
+            >
+              <Crown className="w-3.5 h-3.5 text-amber-400 fill-amber-400/30 shrink-0" />
+              VIP Key — Direct Open
+            </label>
+            <span className="text-[10px] font-bold tracking-wider uppercase text-amber-200/80">
+              No Key Generate
+            </span>
+          </div>
+
+          <div className="flex items-stretch gap-2">
+            <input
+              id="ksl-vip-key-input"
+              type="text"
+              value={vipKeyInput}
+              onChange={(e) => {
+                setVipKeyInput(e.target.value.toUpperCase());
+                setError(null);
+              }}
+              placeholder="Enter VIP Key..."
+              autoComplete="off"
+              spellCheck={false}
+              className="flex-1 min-w-0 h-11 rounded-xl bg-[#080a12] border border-amber-400/45 px-3 font-mono text-sm font-bold tracking-wider text-amber-100 placeholder:text-amber-200/35 focus:outline-none focus:border-amber-300 focus:ring-2 focus:ring-amber-500/25"
+            />
+            <button
+              type="submit"
+              className="h-11 px-4 rounded-xl bg-gradient-to-b from-amber-400 to-amber-600 hover:from-amber-300 hover:to-amber-500 border border-amber-200/60 text-[#1b1102] text-sm font-extrabold flex items-center gap-1.5 shrink-0 transition cursor-pointer shadow-[0_6px_18px_-6px_rgba(245,158,11,0.6)]"
+            >
+              <Crown className="w-4 h-4 shrink-0" />
+              Open
+            </button>
+          </div>
+
+          <p className="mt-2 text-[11px] text-amber-100/70 leading-snug">
+            VIP Key daal kar bina free key banaye direct sabhi apps open karein.
+          </p>
+        </form>
 
         {/* Divider */}
         <div className="mt-4 flex items-center gap-3 text-[11px] font-bold tracking-[0.14em] text-slate-400 uppercase">

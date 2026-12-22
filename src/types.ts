@@ -57,6 +57,7 @@ export interface EduNovaSettings {
   keyPrefix: string;
   keyValidCodes: string;
   keyScope: KeyScope;
+  vipKey?: string;
 }
 
 export interface EduNovaState {

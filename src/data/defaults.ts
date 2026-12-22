@@ -32,6 +32,7 @@ export const DEFAULT_SETTINGS: EduNovaSettings = {
   keyPrefix: 'KSL',
   keyValidCodes: 'KSL-FREE-2026',
   keyScope: 'global',
+  vipKey: '',
 };
 
 export const DEFAULT_APPS: AppItem[] = [

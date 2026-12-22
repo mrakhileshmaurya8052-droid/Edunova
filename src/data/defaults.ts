@@ -19,8 +19,8 @@ export const DEFAULT_SETTINGS: EduNovaSettings = {
   upiPayeeName: 'Khatu Shyam Learning',
   telegramText:
     'OUR LATEST UPDATES KE LIYE TELEGRAM JOIN KAREIN  •  KHATU SHYAM LEARNING VIP STUDY APPS  •  DAILY NOTES & BATCH ALERTS',
-  telegramLink: 'https://t.me/khatushyamlearning',
-  telegramSupportLink: 'https://t.me/khatushyamlearning_support',
+  telegramLink: 'https://t.me/Cheatestbatchwallah',
+  telegramSupportLink: 'https://t.me/Cheatestbatchwallah',
   showTelegramStrip: true,
   webDownloadUrl: '',
   ownerName: 'Khatu Shyam Learning',

@@ -52,6 +52,18 @@ function mergeState(raw?: Partial<EduNovaState> | null): EduNovaState {
   if (mergedSettings.telegramText.includes('EDUNOVA VIP STUDY APPS')) {
     mergedSettings.telegramText = DEFAULT_SETTINGS.telegramText;
   }
+  if (
+    !mergedSettings.telegramLink ||
+    mergedSettings.telegramLink.includes('khatushyamlearning')
+  ) {
+    mergedSettings.telegramLink = DEFAULT_SETTINGS.telegramLink;
+  }
+  if (
+    !mergedSettings.telegramSupportLink ||
+    mergedSettings.telegramSupportLink.includes('khatushyamlearning')
+  ) {
+    mergedSettings.telegramSupportLink = DEFAULT_SETTINGS.telegramSupportLink;
+  }
   return {
     settings: mergedSettings,
     apps:

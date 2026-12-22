@@ -2,10 +2,12 @@ import React, {useEffect, useRef, useState} from 'react';
 import {
   Check,
   CheckCircle2,
+  Copy,
   Download,
   ExternalLink,
   Image as ImageIcon,
   ImagePlus,
+  KeyRound,
   Lock,
   Plus,
   RefreshCw,
@@ -30,8 +32,17 @@ import {
 import {
   formatShortDate,
   normalizeTelegramUrl,
+  normalizeUrl,
   readAndCompressImage,
 } from '../utils/image';
+import {
+  buildAutoUnlockUrl,
+  cleanPrefix,
+  clearAllUnlocks,
+  generateKeyCode,
+  normalizeKeyInput,
+  parseValidKeys,
+} from '../utils/keyAccess';
 import {describeMediaKind} from '../utils/media';
 import {AppLogoMark} from './AppLogoMark';
 
@@ -54,7 +65,7 @@ interface AdminPanelProps {
   onDeleteSubmission: (id: string) => void;
 }
 
-type AdminTab = 'approvals' | 'apps' | 'settings';
+type AdminTab = 'approvals' | 'apps' | 'keys' | 'settings';
 
 export const AdminPanel: React.FC<AdminPanelProps> = ({
   settings,
@@ -90,6 +101,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [newAppName, setNewAppName] = useState('');
   const [newAppUrl, setNewAppUrl] = useState('');
   const [newAppLogo, setNewAppLogo] = useState<string | undefined>(undefined);
+  const [newKeyInput, setNewKeyInput] = useState('');
 
   // Settings form draft
   const [draft, setDraft] = useState<EduNovaSettings>(settings);
@@ -315,7 +327,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
       {/* Tabs */}
       <div className="shrink-0 bg-[#080d1c] border-b border-slate-800 px-4 py-2.5">
-        <div className="max-w-5xl mx-auto grid grid-cols-3 gap-2">
+        <div className="max-w-5xl mx-auto grid grid-cols-2 sm:grid-cols-4 gap-2">
           <button
             type="button"
             onClick={() => setTab('approvals')}
@@ -342,6 +354,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             type="button"
             onClick={() => {
               setDraft(settings);
+              setTab('keys');
+            }}
+            className={`min-h-[42px] rounded-xl text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+              tab === 'keys'
+                ? 'bg-amber-500/25 border border-amber-400/55 text-amber-200'
+                : 'bg-white/5 border border-white/10 text-slate-300 hover:text-white'
+            }`}
+          >
+            <KeyRound className="w-3.5 h-3.5" />
+            Key System
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setDraft(settings);
               setTab('settings');
             }}
             className={`min-h-[42px] rounded-xl text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
@@ -350,7 +377,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 : 'bg-white/5 border border-white/10 text-slate-300 hover:text-white'
             }`}
           >
-            QR & Settings
+            QR &amp; Settings
           </button>
         </div>
       </div>
@@ -678,7 +705,322 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </section>
           )}
 
-          {/* TAB 3: QR & SETTINGS */}
+          {/* TAB 3: KEY SYSTEM */}
+          {tab === 'keys' && (
+            <form onSubmit={handleSaveSettings} className="space-y-5">
+              {/* Toggle & Core Settings */}
+              <div className="rounded-2xl border border-amber-400/40 bg-[#0b1122] p-4 sm:p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="font-display text-base font-bold text-white flex items-center gap-2">
+                      <KeyRound className="w-4 h-4 text-amber-300" />
+                      VIP 48-Hour Key Verification System
+                    </h3>
+                    <p className="text-xs text-slate-300/80 mt-0.5">
+                      When enabled, clicking any app opens the Key Gate popup. Once verified, students get unrestricted access for the set hours.
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={draft.keySystemEnabled}
+                    onClick={() =>
+                      setDraft((d) => ({
+                        ...d,
+                        keySystemEnabled: !d.keySystemEnabled,
+                      }))
+                    }
+                    className={`min-h-[40px] px-4 rounded-full text-xs font-extrabold uppercase tracking-wider flex items-center gap-2 border transition cursor-pointer ${
+                      draft.keySystemEnabled
+                        ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-200'
+                        : 'bg-slate-800 border-slate-600 text-slate-300'
+                    }`}
+                  >
+                    <span
+                      className={`w-2.5 h-2.5 rounded-full ${
+                        draft.keySystemEnabled ? 'bg-emerald-400' : 'bg-slate-500'
+                      }`}
+                    />
+                    {draft.keySystemEnabled ? 'Key System ON' : 'Key System OFF'}
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-amber-100/85 mb-1.5">
+                      Access Duration (Hours)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={720}
+                      value={draft.keyDurationHours}
+                      onChange={(e) =>
+                        setDraft((d) => ({
+                          ...d,
+                          keyDurationHours: Math.max(1, Number(e.target.value) || 48),
+                        }))
+                      }
+                      className="w-full h-11 rounded-xl bg-[#060914] border border-slate-700 px-3.5 text-sm font-bold text-white focus:outline-none focus:border-amber-400"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-amber-100/85 mb-1.5">
+                      Key Prefix
+                    </label>
+                    <input
+                      type="text"
+                      value={draft.keyPrefix}
+                      onChange={(e) =>
+                        setDraft((d) => ({
+                          ...d,
+                          keyPrefix: cleanPrefix(e.target.value),
+                        }))
+                      }
+                      placeholder="KSL"
+                      className="w-full h-11 rounded-xl bg-[#060914] border border-slate-700 px-3.5 text-sm font-mono font-bold text-amber-200 uppercase focus:outline-none focus:border-amber-400"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-amber-100/85 mb-1.5">
+                      Unlock Scope
+                    </label>
+                    <select
+                      value={draft.keyScope}
+                      onChange={(e) =>
+                        setDraft((d) => ({
+                          ...d,
+                          keyScope: e.target.value === 'per-app' ? 'per-app' : 'global',
+                        }))
+                      }
+                      className="w-full h-11 rounded-xl bg-[#060914] border border-slate-700 px-3 text-sm font-semibold text-white focus:outline-none focus:border-amber-400"
+                    >
+                      <option value="global">Global (Unlock All Apps)</option>
+                      <option value="per-app">Per-App (Each App Separate)</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              {/* VIP Link & Tutorial Video URLs */}
+              <div className="rounded-2xl border border-indigo-400/35 bg-[#0a1024] p-4 sm:p-5 space-y-4">
+                <h4 className="font-display text-sm font-bold text-white uppercase">
+                  VIP Verification &amp; Tutorial Links
+                </h4>
+
+                <div>
+                  <label className="block text-xs font-semibold text-amber-100/85 mb-1.5">
+                    VIP Key Generator Link (Global Shortlink URL)
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={draft.keyGeneratorUrl}
+                      onChange={(e) =>
+                        setDraft((d) => ({...d, keyGeneratorUrl: e.target.value}))
+                      }
+                      placeholder="https://your-shortlink-or-vip-portal.com/..."
+                      className="flex-1 min-w-0 h-11 rounded-xl bg-[#060914] border border-slate-700 px-3.5 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
+                    />
+                    {draft.keyGeneratorUrl.trim() && (
+                      <a
+                        href={normalizeUrl(draft.keyGeneratorUrl)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="h-11 px-3 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/45 text-amber-100 text-xs font-bold flex items-center gap-1 shrink-0"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        Test
+                      </a>
+                    )}
+                  </div>
+                  <p className="mt-1 text-[11px] text-slate-400">
+                    Students tap &ldquo;Unlock {draft.keyDurationHours}-Hour Free Key&rdquo; to open this link. You can also set a separate VIP link per app inside the Apps tab.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-amber-100/85 mb-1.5">
+                    How to Generate Key Video URL (Red YouTube Card)
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={draft.keyTutorialUrl}
+                      onChange={(e) =>
+                        setDraft((d) => ({...d, keyTutorialUrl: e.target.value}))
+                      }
+                      placeholder="https://youtube.com/watch?v=..."
+                      className="flex-1 min-w-0 h-11 rounded-xl bg-[#060914] border border-slate-700 px-3.5 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-rose-400"
+                    />
+                    {draft.keyTutorialUrl.trim() && (
+                      <a
+                        href={normalizeUrl(draft.keyTutorialUrl)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="h-11 px-3 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/45 text-rose-100 text-xs font-bold flex items-center gap-1 shrink-0"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        Test
+                      </a>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Active Keys & Auto-Unlock Return Link Generator */}
+              <div className="rounded-2xl border border-emerald-400/35 bg-[#07181d] p-4 sm:p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="font-display text-sm font-bold text-white uppercase">
+                      Valid Keys &amp; Auto-Unlock Return Links
+                    </h4>
+                    <p className="text-[11px] text-emerald-100/75 mt-0.5">
+                      Paste the Return Link as your shortlink&apos;s destination URL so students unlock automatically when redirected back!
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const created = generateKeyCode(draft.keyPrefix || 'KSL');
+                      const existing = parseValidKeys(draft.keyValidCodes);
+                      const nextKeys = [created, ...existing].join(', ');
+                      setDraft((d) => ({...d, keyValidCodes: nextKeys}));
+                      showToast(`Generated ${created} — remember to tap Save Key Settings.`);
+                    }}
+                    className="min-h-[38px] px-3.5 rounded-xl bg-gradient-to-r from-amber-500 to-indigo-500 hover:brightness-110 text-white text-xs font-extrabold uppercase tracking-wider flex items-center gap-1.5 cursor-pointer shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Generate New Key
+                  </button>
+                </div>
+
+                {/* Add custom key input */}
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={newKeyInput}
+                    onChange={(e) => setNewKeyInput(e.target.value.toUpperCase())}
+                    placeholder={`Add custom key (e.g. ${cleanPrefix(draft.keyPrefix)}-2026-VIP)`}
+                    className="flex-1 min-w-0 h-11 rounded-xl bg-[#060914] border border-slate-700 px-3.5 font-mono text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-400"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const cleaned = normalizeKeyInput(newKeyInput);
+                      if (!cleaned) return;
+                      const existing = parseValidKeys(draft.keyValidCodes);
+                      if (!existing.includes(cleaned)) {
+                        setDraft((d) => ({
+                          ...d,
+                          keyValidCodes: [cleaned, ...existing].join(', '),
+                        }));
+                      }
+                      setNewKeyInput('');
+                      showToast(`Added ${cleaned} — tap Save Key Settings to apply.`);
+                    }}
+                    className="h-11 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold uppercase cursor-pointer shrink-0"
+                  >
+                    Add Key
+                  </button>
+                </div>
+
+                {/* List of valid keys with 1-tap Copy Return Link */}
+                <div className="space-y-2">
+                  {parseValidKeys(draft.keyValidCodes).length === 0 ? (
+                    <p className="text-xs text-amber-200 bg-amber-950/50 border border-amber-400/35 rounded-xl px-3.5 py-2.5">
+                      No active keys yet. Tap &ldquo;Generate New Key&rdquo; to create one.
+                    </p>
+                  ) : (
+                    parseValidKeys(draft.keyValidCodes).map((keyCode) => {
+                      const returnUrl = buildAutoUnlockUrl(keyCode);
+                      return (
+                        <div
+                          key={keyCode}
+                          className="rounded-xl border border-slate-700/80 bg-[#060914] px-3 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0">
+                            <p className="font-mono text-sm font-bold text-amber-300 tracking-wider truncate">
+                              {keyCode}
+                            </p>
+                            <p className="font-mono text-[10px] text-slate-400 truncate mt-0.5">
+                              {returnUrl}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void navigator.clipboard?.writeText(keyCode);
+                                showToast(`Key copied: ${keyCode}`);
+                              }}
+                              className="min-h-[34px] px-2.5 rounded-lg bg-white/10 hover:bg-white/20 text-slate-100 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                            >
+                              <Copy className="w-3 h-3" />
+                              Key
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void navigator.clipboard?.writeText(returnUrl);
+                                showToast('Auto-Unlock Return Link copied!');
+                              }}
+                              className="min-h-[34px] px-2.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                            >
+                              <Copy className="w-3 h-3" />
+                              Return Link
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const next = parseValidKeys(draft.keyValidCodes).filter(
+                                  (k) => k !== keyCode
+                                );
+                                setDraft((d) => ({
+                                  ...d,
+                                  keyValidCodes: next.join(', '),
+                                }));
+                              }}
+                              aria-label={`Remove ${keyCode}`}
+                              className="min-w-[34px] min-h-[34px] rounded-lg bg-rose-500/15 hover:bg-rose-500/30 text-rose-300 flex items-center justify-center cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="submit"
+                  className="w-full sm:w-auto min-h-[48px] px-8 rounded-full nova-open-btn text-white text-sm font-extrabold uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Save className="w-4 h-4" />
+                  Save Key Settings
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearAllUnlocks();
+                    showToast('Your device unlock was reset. Open an app to test the Key Gate.');
+                  }}
+                  className="min-h-[48px] px-5 rounded-full border border-amber-400/40 bg-amber-500/12 hover:bg-amber-500/22 text-amber-200 text-xs font-bold uppercase tracking-wider flex items-center gap-2 cursor-pointer"
+                >
+                  <Lock className="w-4 h-4" />
+                  Lock My Device (Test)
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* TAB 4: QR & SETTINGS */}
           {tab === 'settings' && (
             <form onSubmit={handleSaveSettings} className="space-y-5">
               {/* Uploads Row: Payment QR, Store Logo, Hero Banner */}
@@ -1136,14 +1478,16 @@ interface AppEditorRowProps {
 const AppEditorRow: React.FC<AppEditorRowProps> = ({app, onUpdate, onDelete}) => {
   const [name, setName] = useState(app.name);
   const [url, setUrl] = useState(app.url);
+  const [keyUrl, setKeyUrl] = useState(app.keyUrl ?? '');
   const [useProxy, setUseProxy] = useState<boolean>(app.useProxy !== false);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setName(app.name);
     setUrl(app.url);
+    setKeyUrl(app.keyUrl ?? '');
     setUseProxy(app.useProxy !== false);
-  }, [app.name, app.url, app.useProxy]);
+  }, [app.name, app.url, app.keyUrl, app.useProxy]);
 
   return (
     <div className="nova-store-card rounded-2xl p-4 space-y-3">
@@ -1175,6 +1519,15 @@ const AppEditorRow: React.FC<AppEditorRowProps> = ({app, onUpdate, onDelete}) =>
         placeholder="Hidden target link (https://...)"
         aria-label="Hidden target link"
         className="w-full h-10 rounded-lg bg-[#060914] border border-slate-700 px-3 text-xs text-sky-200 focus:outline-none focus:border-amber-400"
+      />
+
+      <input
+        type="text"
+        value={keyUrl}
+        onChange={(e) => setKeyUrl(e.target.value)}
+        placeholder="VIP Key Link override (Optional — uses global if empty)"
+        aria-label="Per-app VIP Key Link"
+        className="w-full h-10 rounded-lg bg-[#060914] border border-amber-500/35 px-3 text-xs text-amber-200 placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
       />
 
       <div className="flex flex-wrap items-center gap-2">
@@ -1225,6 +1578,7 @@ const AppEditorRow: React.FC<AppEditorRowProps> = ({app, onUpdate, onDelete}) =>
             onUpdate({
               name: name.trim().toUpperCase(),
               url: url.trim(),
+              keyUrl: keyUrl.trim() || undefined,
               openType: 'webview',
               useProxy,
             })

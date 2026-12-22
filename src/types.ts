@@ -12,6 +12,7 @@ export interface AppItem {
   url: string;
   openType: OpenType;
   useProxy?: boolean;
+  keyUrl?: string;
   badgeText: string;
   iconKey: string;
   logoDataUrl?: string;
@@ -27,6 +28,8 @@ export interface PaymentSubmission {
   submittedAt: string;
   reviewedAt?: string;
 }
+
+export type KeyScope = 'global' | 'per-app';
 
 export interface EduNovaSettings {
   appName: string;
@@ -47,6 +50,13 @@ export interface EduNovaSettings {
   webDownloadUrl?: string;
   ownerName: string;
   ownerNote: string;
+  keySystemEnabled: boolean;
+  keyDurationHours: number;
+  keyGeneratorUrl: string;
+  keyTutorialUrl: string;
+  keyPrefix: string;
+  keyValidCodes: string;
+  keyScope: KeyScope;
 }
 
 export interface EduNovaState {

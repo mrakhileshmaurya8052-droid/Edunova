@@ -25,6 +25,13 @@ export const DEFAULT_SETTINGS: EduNovaSettings = {
   webDownloadUrl: '',
   ownerName: 'Khatu Shyam Learning',
   ownerNote: 'Official support, batch updates, and instant approval help on Telegram.',
+  keySystemEnabled: true,
+  keyDurationHours: 48,
+  keyGeneratorUrl: '',
+  keyTutorialUrl: '',
+  keyPrefix: 'KSL',
+  keyValidCodes: 'KSL-FREE-2026',
+  keyScope: 'global',
 };
 
 export const DEFAULT_APPS: AppItem[] = [

@@ -33,24 +33,40 @@ const DEFAULT_SESSION: SessionState = {
 function mergeState(raw?: Partial<EduNovaState> | null): EduNovaState {
   if (!raw) return DEFAULT_STATE;
   const mergedSettings = {...DEFAULT_SETTINGS, ...(raw.settings ?? {})};
-  if (mergedSettings.appName === 'EduNova') {
+  if (
+    !mergedSettings.appName ||
+    mergedSettings.appName.toLowerCase().includes('edunova')
+  ) {
     mergedSettings.appName = DEFAULT_SETTINGS.appName;
   }
   if (
-    mergedSettings.popupText.startsWith('EduNova Official Study Portal') ||
+    mergedSettings.popupText.toLowerCase().includes('edunova') ||
     mergedSettings.popupText.includes('Enter Access Code to Continue')
   ) {
     mergedSettings.popupText = DEFAULT_SETTINGS.popupText;
   }
-  if (mergedSettings.ownerName === 'Ramdev EduNova') {
+  if (
+    !mergedSettings.ownerName ||
+    mergedSettings.ownerName.toLowerCase().includes('edunova') ||
+    mergedSettings.ownerName.toLowerCase().includes('ramdev')
+  ) {
     mergedSettings.ownerName = DEFAULT_SETTINGS.ownerName;
   }
-  if (mergedSettings.upiId === 'edunova@upi') {
+  if (
+    mergedSettings.upiId.toLowerCase().includes('edunova') ||
+    mergedSettings.upiPayeeName.toLowerCase().includes('edunova')
+  ) {
     mergedSettings.upiId = DEFAULT_SETTINGS.upiId;
     mergedSettings.upiPayeeName = DEFAULT_SETTINGS.upiPayeeName;
   }
-  if (mergedSettings.telegramText.includes('EDUNOVA VIP STUDY APPS')) {
+  if (mergedSettings.telegramText.toLowerCase().includes('edunova')) {
     mergedSettings.telegramText = DEFAULT_SETTINGS.telegramText;
+  }
+  if (
+    mergedSettings.storeLogoDataUrl &&
+    mergedSettings.storeLogoDataUrl.includes('edunova_logo_mark')
+  ) {
+    mergedSettings.storeLogoDataUrl = undefined;
   }
   if (
     !mergedSettings.telegramLink ||

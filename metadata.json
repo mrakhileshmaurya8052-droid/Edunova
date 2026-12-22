@@ -1,5 +1,5 @@
 {
-  "name": "EduNova",
+  "name": "Khatu Shyam Learning",
   "description": "Premium study app store and education hub with access verification, payment approval, and integrated web/app access.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]

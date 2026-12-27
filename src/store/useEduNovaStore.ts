@@ -43,7 +43,12 @@ function normalizeAppItem(app: AppItem, idx: number): AppItem {
     app.viewerMode || (app.useProxy === false ? 'direct' : 'proxy');
   const servers =
     Array.isArray(app.servers) && app.servers.length > 0
-      ? app.servers.filter((s) => s && typeof s.url === 'string' && s.url.trim())
+      ? app.servers.filter(
+          (s) =>
+            s &&
+            ((typeof s.url === 'string' && s.url.trim()) ||
+              (typeof s.id === 'string' && s.id.trim()))
+        )
       : app.url?.trim()
         ? [{id: 'srv-1', label: 'Server', url: app.url.trim()}]
         : [];

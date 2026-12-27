@@ -40,23 +40,26 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
 
   const media = useMemo(() => resolveHiddenMedia(activeUrl), [activeUrl]);
   const blockSocial = settings.blockSocialLinks !== false;
-  const canUseProxy = media.kind === 'page' && syncMode === 'cloud';
 
   const prefersProxy =
     app.viewerMode === 'proxy' ||
     (app.viewerMode !== 'direct' &&
       app.viewerMode !== 'video' &&
       app.useProxy !== false);
-  const useProxy = canUseProxy && prefersProxy;
+  const useProxy =
+    syncMode === 'cloud' &&
+    (!activeUrl.trim() || (media.kind === 'page' && prefersProxy));
 
   const isVideoLike =
-    media.kind === 'video' ||
-    media.kind === 'hls' ||
-    media.kind === 'youtube' ||
-    media.kind === 'embed';
-  const isAudio = media.kind === 'audio';
-  const isImage = media.kind === 'image';
-  const usesNativeVideo = media.kind === 'video' || media.kind === 'hls';
+    !useProxy &&
+    (media.kind === 'video' ||
+      media.kind === 'hls' ||
+      media.kind === 'youtube' ||
+      media.kind === 'embed');
+  const isAudio = !useProxy && media.kind === 'audio';
+  const isImage = !useProxy && media.kind === 'image';
+  const usesNativeVideo =
+    !useProxy && (media.kind === 'video' || media.kind === 'hls');
 
   const serverParam =
     server?.id && app.servers?.some((s) => s.id === server.id)
@@ -111,7 +114,7 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
 
   // Adaptive HLS.js playback for .m3u8 lecture streams
   useEffect(() => {
-    if (media.kind !== 'hls') return;
+    if (useProxy || media.kind !== 'hls') return;
     const videoEl = videoRef.current;
     if (!videoEl) return;
 
@@ -146,7 +149,7 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
     return () => {
       if (hls) hls.destroy();
     };
-  }, [media.kind, media.src, reloadKey]);
+  }, [useProxy, media.kind, media.src, reloadKey]);
 
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {

@@ -16,7 +16,7 @@ export const ServerPickerModal: React.FC<ServerPickerModalProps> = ({
 }) => {
   const servers: ServerLink[] =
     Array.isArray(app.servers) && app.servers.length > 0
-      ? app.servers.filter((s) => s.url?.trim())
+      ? app.servers.filter((s) => s && (s.url?.trim() || s.id?.trim()))
       : [{id: 'srv-1', label: 'Server', url: app.url}];
 
   const isVip = (app.badgeText || '').toUpperCase().includes('VIP');

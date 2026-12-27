@@ -1,5 +1,10 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
-import {DEFAULT_APPS, DEFAULT_SETTINGS, DEFAULT_STATE} from '../data/defaults';
+import {
+  DEFAULT_APPS,
+  DEFAULT_HERO_SLIDES,
+  DEFAULT_SETTINGS,
+  DEFAULT_STATE,
+} from '../data/defaults';
 import {
   AppItem,
   ApprovalStatus,
@@ -9,14 +14,14 @@ import {
 } from '../types';
 import {fetchCloudState, postCloudAction} from '../utils/cloudSync';
 import {deleteCookie, getCookie, setCookie} from '../utils/cookies';
+import {getDeviceProfile} from '../utils/deviceLock';
 import {normalizePhoneDigits} from '../utils/image';
 
-const STORAGE_KEY = 'edunova_app_state_v1';
-const SESSION_KEY = 'edunova_session_v1';
-const COOKIE_ACCESS_KEY = 'edunova_access';
-const COOKIE_SUBMISSION_KEY = 'edunova_sub_id';
-const COOKIE_ENABLED_KEY = 'edunova_cookies';
-const SYNC_CHANNEL = 'edunova_sync_v1';
+const STORAGE_KEY = 'ksl_portal_state_v3';
+const SESSION_KEY = 'ksl_portal_session_v3';
+const COOKIE_ACCESS_KEY = 'ksl_access_v3';
+const COOKIE_SUBMISSION_KEY = 'ksl_sub_id_v3';
+const SYNC_CHANNEL = 'ksl_sync_v3';
 
 export type SyncMode = 'checking' | 'cloud' | 'local';
 
@@ -30,20 +35,43 @@ const DEFAULT_SESSION: SessionState = {
   submissionId: null,
 };
 
+function normalizeAppItem(app: AppItem, idx: number): AppItem {
+  const category = app.category || 'Apps';
+  const cardStyle =
+    app.cardStyle || (category === 'Apps' ? 'icon' : 'thumbnail');
+  const viewerMode =
+    app.viewerMode || (app.useProxy === false ? 'direct' : 'proxy');
+  const servers =
+    Array.isArray(app.servers) && app.servers.length > 0
+      ? app.servers.filter((s) => s && typeof s.url === 'string' && s.url.trim())
+      : app.url?.trim()
+        ? [{id: 'srv-1', label: 'Server', url: app.url.trim()}]
+        : [];
+  return {
+    ...app,
+    servers,
+    openType: 'webview',
+    category,
+    cardStyle,
+    viewerMode,
+    useProxy: viewerMode === 'proxy' || viewerMode === 'pdf',
+    enabled: app.enabled !== false,
+    sortOrder: typeof app.sortOrder === 'number' ? app.sortOrder : (idx + 1) * 10,
+  };
+}
+
 function mergeState(raw?: Partial<EduNovaState> | null): EduNovaState {
   if (!raw) return DEFAULT_STATE;
-  const mergedSettings = {...DEFAULT_SETTINGS, ...(raw.settings ?? {})};
+  const mergedSettings: EduNovaSettings = {
+    ...DEFAULT_SETTINGS,
+    ...(raw.settings ?? {}),
+  };
+
   if (
     !mergedSettings.appName ||
     mergedSettings.appName.toLowerCase().includes('edunova')
   ) {
     mergedSettings.appName = DEFAULT_SETTINGS.appName;
-  }
-  if (
-    mergedSettings.popupText.toLowerCase().includes('edunova') ||
-    mergedSettings.popupText.includes('Enter Access Code to Continue')
-  ) {
-    mergedSettings.popupText = DEFAULT_SETTINGS.popupText;
   }
   if (
     !mergedSettings.ownerName ||
@@ -53,20 +81,10 @@ function mergeState(raw?: Partial<EduNovaState> | null): EduNovaState {
     mergedSettings.ownerName = DEFAULT_SETTINGS.ownerName;
   }
   if (
-    mergedSettings.upiId.toLowerCase().includes('edunova') ||
-    mergedSettings.upiPayeeName.toLowerCase().includes('edunova')
+    !mergedSettings.adminCode ||
+    mergedSettings.adminCode === 'Ramdev123@'
   ) {
-    mergedSettings.upiId = DEFAULT_SETTINGS.upiId;
-    mergedSettings.upiPayeeName = DEFAULT_SETTINGS.upiPayeeName;
-  }
-  if (mergedSettings.telegramText.toLowerCase().includes('edunova')) {
-    mergedSettings.telegramText = DEFAULT_SETTINGS.telegramText;
-  }
-  if (
-    mergedSettings.storeLogoDataUrl &&
-    mergedSettings.storeLogoDataUrl.includes('edunova_logo_mark')
-  ) {
-    mergedSettings.storeLogoDataUrl = undefined;
+    mergedSettings.adminCode = DEFAULT_SETTINGS.adminCode;
   }
   if (
     !mergedSettings.telegramLink ||
@@ -80,12 +98,30 @@ function mergeState(raw?: Partial<EduNovaState> | null): EduNovaState {
   ) {
     mergedSettings.telegramSupportLink = DEFAULT_SETTINGS.telegramSupportLink;
   }
+  if (
+    !Array.isArray(mergedSettings.heroSlides) ||
+    mergedSettings.heroSlides.length === 0
+  ) {
+    mergedSettings.heroSlides = DEFAULT_HERO_SLIDES;
+  }
+  if (typeof mergedSettings.gateEnabled !== 'boolean') {
+    mergedSettings.gateEnabled = true;
+  }
+  if (typeof mergedSettings.deviceLockEnabled !== 'boolean') {
+    mergedSettings.deviceLockEnabled = true;
+  }
+  if (typeof mergedSettings.blockSocialLinks !== 'boolean') {
+    mergedSettings.blockSocialLinks = true;
+  }
+
+  const apps =
+    Array.isArray(raw.apps) && raw.apps.length > 0
+      ? raw.apps.map((a, i) => normalizeAppItem(a, i))
+      : DEFAULT_APPS;
+
   return {
     settings: mergedSettings,
-    apps:
-      Array.isArray(raw.apps) && raw.apps.length > 0
-        ? raw.apps.map((app) => ({...app, openType: 'webview' as const}))
-        : DEFAULT_APPS,
+    apps,
     submissions: Array.isArray(raw.submissions) ? raw.submissions : [],
   };
 }
@@ -101,14 +137,13 @@ function loadState(): EduNovaState {
 }
 
 function writeSessionCookies(session: SessionState): void {
-  setCookie(COOKIE_ENABLED_KEY, '1');
   if (session.accessUnlocked) {
-    setCookie(COOKIE_ACCESS_KEY, '1');
+    setCookie(COOKIE_ACCESS_KEY, '1', 60 * 60 * 24 * 30);
   } else {
     deleteCookie(COOKIE_ACCESS_KEY);
   }
   if (session.submissionId) {
-    setCookie(COOKIE_SUBMISSION_KEY, session.submissionId);
+    setCookie(COOKIE_SUBMISSION_KEY, session.submissionId, 60 * 60 * 24 * 90);
   } else {
     deleteCookie(COOKIE_SUBMISSION_KEY);
   }
@@ -117,17 +152,13 @@ function writeSessionCookies(session: SessionState): void {
 function loadSession(): SessionState {
   const cookieAccess = getCookie(COOKIE_ACCESS_KEY) === '1';
   const cookieSubId = getCookie(COOKIE_SUBMISSION_KEY);
-
   try {
     const raw = window.localStorage.getItem(SESSION_KEY);
     if (!raw) {
-      if (cookieAccess || cookieSubId) {
-        return {
-          accessUnlocked: cookieAccess,
-          submissionId: cookieSubId || null,
-        };
-      }
-      return DEFAULT_SESSION;
+      return {
+        accessUnlocked: cookieAccess,
+        submissionId: cookieSubId || null,
+      };
     }
     const parsed = JSON.parse(raw) as Partial<SessionState>;
     return {
@@ -161,8 +192,15 @@ function broadcastChange(): void {
     ch.postMessage({type: 'state_updated', ts: Date.now()});
     ch.close();
   } catch {
-    // Ignore channel errors in restricted contexts
+    // Ignore channel errors
   }
+}
+
+function computeLocalActiveMembers(submissions: PaymentSubmission[]): number {
+  const approved = submissions.filter(
+    (s) => s.status === 'approved' && !s.blocked
+  ).length;
+  return Math.max(1, approved);
 }
 
 export function useEduNovaStore() {
@@ -171,46 +209,43 @@ export function useEduNovaStore() {
   const [storageWarning, setStorageWarning] = useState<string | null>(null);
   const [syncMode, setSyncMode] = useState<SyncMode>('checking');
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [cloudActiveMembers, setCloudActiveMembers] = useState<number | null>(null);
   const stateRef = useRef(state);
   stateRef.current = state;
-
-  useEffect(() => {
-    setCookie(COOKIE_ENABLED_KEY, '1');
-  }, []);
 
   const applyLocalState = useCallback((next: EduNovaState, broadcast = false) => {
     stateRef.current = next;
     setState(next);
     const ok = safeWrite(STORAGE_KEY, next);
-    if (!ok) {
-      setStorageWarning(
-        'Browser storage is nearly full. Delete old screenshots or upload smaller images.'
-      );
-    } else {
-      setStorageWarning(null);
-    }
+    setStorageWarning(
+      ok
+        ? null
+        : 'Browser storage is nearly full. Delete old screenshots or upload smaller images.'
+    );
     if (broadcast) broadcastChange();
     return ok;
   }, []);
 
   const commitState = useCallback(
     (updater: (prev: EduNovaState) => EduNovaState) => {
-      let ok = true;
       const next = updater(stateRef.current);
-      ok = applyLocalState(next, true);
+      const ok = applyLocalState(next, true);
       return {ok, next};
     },
     [applyLocalState]
   );
 
-  const commitSession = useCallback((updater: (prev: SessionState) => SessionState) => {
-    setSession((prev) => {
-      const next = updater(prev);
-      safeWrite(SESSION_KEY, next);
-      writeSessionCookies(next);
-      return next;
-    });
-  }, []);
+  const commitSession = useCallback(
+    (updater: (prev: SessionState) => SessionState) => {
+      setSession((prev) => {
+        const next = updater(prev);
+        safeWrite(SESSION_KEY, next);
+        writeSessionCookies(next);
+        return next;
+      });
+    },
+    []
+  );
 
   const syncFromCloud = useCallback(async (): Promise<EduNovaState> => {
     const localSnapshot = loadState();
@@ -218,12 +253,16 @@ export function useEduNovaStore() {
     if (!resp.configured) {
       setSyncMode('local');
       setState(localSnapshot);
+      setCloudActiveMembers(null);
       setLastSyncedAt(new Date().toISOString());
       return localSnapshot;
     }
 
     setSyncMode('cloud');
     setLastSyncedAt(new Date().toISOString());
+    if (typeof resp.activeMembers === 'number') {
+      setCloudActiveMembers(resp.activeMembers);
+    }
 
     if (resp.state) {
       const merged = mergeState(resp.state);
@@ -231,11 +270,13 @@ export function useEduNovaStore() {
       return merged;
     }
 
-    // First-time cloud initialization: seed defaults once
     const seeded = await postCloudAction({
       action: 'replaceAll',
       state: localSnapshot,
     });
+    if (typeof seeded.activeMembers === 'number') {
+      setCloudActiveMembers(seeded.activeMembers);
+    }
     if (seeded.state) {
       const merged = mergeState(seeded.state);
       applyLocalState(merged, false);
@@ -244,26 +285,43 @@ export function useEduNovaStore() {
     return localSnapshot;
   }, [applyLocalState]);
 
-  // Initial sync on mount + gentle 10s background sync so admin edits appear live on student phones
+  // Real-time cloud sync & active member presence heartbeat
   useEffect(() => {
-    void syncFromCloud();
-    const interval = window.setInterval(() => {
+    const sendHeartbeat = async () => {
+      const device = getDeviceProfile();
+      const res = await postCloudAction({
+        action: 'heartbeat',
+        deviceId: device.deviceId,
+      });
+      if (res.configured && typeof res.activeMembers === 'number') {
+        setCloudActiveMembers(res.activeMembers);
+      }
+    };
+
+    void syncFromCloud().then(() => sendHeartbeat());
+
+    const syncInterval = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
         void syncFromCloud();
       }
     }, 10000);
-    return () => window.clearInterval(interval);
+
+    const hbInterval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void sendHeartbeat();
+      }
+    }, 25000);
+
+    return () => {
+      window.clearInterval(syncInterval);
+      window.clearInterval(hbInterval);
+    };
   }, [syncFromCloud]);
 
-  // Cross-tab live sync via storage event AND BroadcastChannel
   useEffect(() => {
     const handleStorage = (e: StorageEvent) => {
-      if (e.key === STORAGE_KEY) {
-        setState(loadState());
-      }
-      if (e.key === SESSION_KEY) {
-        setSession(loadSession());
-      }
+      if (e.key === STORAGE_KEY) setState(loadState());
+      if (e.key === SESSION_KEY) setSession(loadSession());
     };
     window.addEventListener('storage', handleStorage);
 
@@ -300,28 +358,62 @@ export function useEduNovaStore() {
     commitSession((prev) => ({...prev, accessUnlocked: true}));
   }, [commitSession]);
 
+  const logoutSession = useCallback(() => {
+    commitSession(() => ({accessUnlocked: false, submissionId: null}));
+  }, [commitSession]);
+
   const submitPayment = useCallback(
     async (payload: {
       name: string;
       phone: string;
+      telegramUsername?: string;
       screenshotDataUrl: string;
     }): Promise<{ok: boolean; entry?: PaymentSubmission; error?: string}> => {
+      const device = getDeviceProfile();
+      const targetDigits = normalizePhoneDigits(payload.phone);
+
+      const existing = stateRef.current.submissions.find(
+        (s) => normalizePhoneDigits(s.phone) === targetDigits
+      );
+      if (
+        existing &&
+        existing.status === 'approved' &&
+        existing.deviceLocked !== false &&
+        stateRef.current.settings.deviceLockEnabled &&
+        existing.deviceId &&
+        existing.deviceId !== device.deviceId
+      ) {
+        return {
+          ok: false,
+          error: `Ye mobile number pehle se doosre device (${existing.deviceLabel || existing.deviceId}) se locked hai. Admin se Device Reset karwayein.`,
+        };
+      }
+
       const id = `sub_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const entry: PaymentSubmission = {
         id,
         name: payload.name.trim(),
         phone: payload.phone.trim(),
+        telegramUsername: payload.telegramUsername?.trim() || '',
         screenshotDataUrl: payload.screenshotDataUrl,
         status: 'pending',
         submittedAt: new Date().toISOString(),
+        deviceId: device.deviceId,
+        deviceLabel: device.summary,
+        deviceLocked: true,
+        blocked: false,
       };
 
       const {ok} = commitState((prev) => ({
         ...prev,
-        submissions: [entry, ...prev.submissions],
+        submissions: [
+          entry,
+          ...prev.submissions.filter(
+            (s) => normalizePhoneDigits(s.phone) !== targetDigits
+          ),
+        ],
       }));
 
-      // Attempt cross-device cloud save when Vercel KV / Upstash Redis is configured
       const cloudRes = await postCloudAction({
         action: 'submitPayment',
         submission: entry,
@@ -329,6 +421,9 @@ export function useEduNovaStore() {
 
       if (cloudRes.configured) {
         setSyncMode('cloud');
+        if (typeof cloudRes.activeMembers === 'number') {
+          setCloudActiveMembers(cloudRes.activeMembers);
+        }
         if (cloudRes.error) {
           return {
             ok: false,
@@ -338,11 +433,7 @@ export function useEduNovaStore() {
         if (cloudRes.state) {
           applyLocalState(mergeState(cloudRes.state), true);
         }
-        commitSession((prev) => ({
-          ...prev,
-          accessUnlocked: true,
-          submissionId: id,
-        }));
+        commitSession(() => ({accessUnlocked: true, submissionId: id}));
         return {ok: true, entry};
       }
 
@@ -350,44 +441,71 @@ export function useEduNovaStore() {
         return {
           ok: false,
           error:
-            'Could not save screenshot because browser storage is full. Please upload a smaller image.',
+            'Browser storage full hai. Chhota screenshot upload karein ya purane requests delete karein.',
         };
       }
 
-      commitSession((prev) => ({
-        ...prev,
-        accessUnlocked: true,
-        submissionId: id,
-      }));
+      commitSession(() => ({accessUnlocked: true, submissionId: id}));
       return {ok: true, entry};
     },
     [applyLocalState, commitSession, commitState]
   );
 
+  const updateSubmission = useCallback(
+    (id: string, patch: Partial<PaymentSubmission>) => {
+      commitState((prev) => ({
+        ...prev,
+        submissions: prev.submissions.map((item) =>
+          item.id === id ? {...item, ...patch} : item
+        ),
+      }));
+      void postCloudAction({action: 'updateSubmission', id, patch}).then(
+        (res) => {
+          if (res.configured && res.state) {
+            applyLocalState(mergeState(res.state), true);
+          }
+          if (typeof res.activeMembers === 'number') {
+            setCloudActiveMembers(res.activeMembers);
+          }
+        }
+      );
+    },
+    [applyLocalState, commitState]
+  );
+
+  const bindCurrentDevice = useCallback(
+    (id: string) => {
+      const device = getDeviceProfile();
+      updateSubmission(id, {
+        deviceId: device.deviceId,
+        deviceLabel: device.summary,
+        deviceLocked: true,
+      });
+    },
+    [updateSubmission]
+  );
+
   const manualApproveByPhone = useCallback(
-    async (name: string, phone: string) => {
+    async (name: string, phone: string, customDeviceId?: string) => {
       const targetDigits = normalizePhoneDigits(phone);
       const existing = stateRef.current.submissions.find(
         (s) => normalizePhoneDigits(s.phone) === targetDigits
       );
 
       if (existing) {
-        commitState((prev) => ({
-          ...prev,
-          submissions: prev.submissions.map((item) =>
-            item.id === existing.id
-              ? {...item, status: 'approved', reviewedAt: new Date().toISOString()}
-              : item
-          ),
-        }));
-        const res = await postCloudAction({
-          action: 'updateSubmissionStatus',
-          id: existing.id,
+        const patch: Partial<PaymentSubmission> = {
           status: 'approved',
-        });
-        if (res.configured && res.state) {
-          applyLocalState(mergeState(res.state), true);
-        }
+          blocked: false,
+          reviewedAt: new Date().toISOString(),
+          ...(customDeviceId?.trim()
+            ? {
+                deviceId: customDeviceId.trim().toUpperCase(),
+                deviceLabel: 'Admin Bound Device',
+                deviceLocked: true,
+              }
+            : {}),
+        };
+        updateSubmission(existing.id, patch);
         return;
       }
 
@@ -400,6 +518,14 @@ export function useEduNovaStore() {
         status: 'approved',
         submittedAt: new Date().toISOString(),
         reviewedAt: new Date().toISOString(),
+        deviceId: customDeviceId?.trim()
+          ? customDeviceId.trim().toUpperCase()
+          : '',
+        deviceLabel: customDeviceId?.trim()
+          ? 'Admin Bound Device'
+          : 'Auto-locks on first login',
+        deviceLocked: true,
+        blocked: false,
       };
       commitState((prev) => ({
         ...prev,
@@ -412,8 +538,11 @@ export function useEduNovaStore() {
       if (res.configured && res.state) {
         applyLocalState(mergeState(res.state), true);
       }
+      if (typeof res.activeMembers === 'number') {
+        setCloudActiveMembers(res.activeMembers);
+      }
     },
-    [applyLocalState, commitState]
+    [applyLocalState, commitState, updateSubmission]
   );
 
   const resetSubmission = useCallback(() => {
@@ -445,10 +574,24 @@ export function useEduNovaStore() {
           if (res.configured && res.state) {
             applyLocalState(mergeState(res.state), true);
           }
+          if (typeof res.activeMembers === 'number') {
+            setCloudActiveMembers(res.activeMembers);
+          }
         }
       );
     },
     [applyLocalState, commitState]
+  );
+
+  const resetDeviceLock = useCallback(
+    (id: string) => {
+      updateSubmission(id, {
+        deviceId: '',
+        deviceLabel: 'Unlocked — binds on next login',
+        deviceLocked: true,
+      });
+    },
+    [updateSubmission]
   );
 
   const deleteSubmission = useCallback(
@@ -509,13 +652,58 @@ export function useEduNovaStore() {
 
   const addApp = useCallback(
     (app: Omit<AppItem, 'id'>) => {
-      const id = `app_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      const newItem: AppItem = {...app, id};
+      const id = `item_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const maxOrder = stateRef.current.apps.reduce(
+        (acc, it) => Math.max(acc, it.sortOrder ?? 0),
+        0
+      );
+      const newItem = normalizeAppItem(
+        {...app, id, sortOrder: app.sortOrder ?? maxOrder + 10},
+        stateRef.current.apps.length
+      );
       commitState((prev) => ({
         ...prev,
         apps: [...prev.apps, newItem],
       }));
       void postCloudAction({action: 'addApp', app: newItem}).then((res) => {
+        if (res.configured && res.state) {
+          applyLocalState(mergeState(res.state), true);
+        }
+      });
+    },
+    [applyLocalState, commitState]
+  );
+
+  const duplicateApp = useCallback(
+    (id: string) => {
+      const src = stateRef.current.apps.find((a) => a.id === id);
+      if (!src) return;
+      const {id: _ignored, ...rest} = src;
+      addApp({
+        ...rest,
+        name: `${src.name} Copy`,
+        sortOrder: (src.sortOrder ?? 0) + 1,
+      });
+    },
+    [addApp]
+  );
+
+  const moveAppOrder = useCallback(
+    (id: string, direction: 'up' | 'down') => {
+      const sorted = [...stateRef.current.apps].sort(
+        (a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0)
+      );
+      const idx = sorted.findIndex((a) => a.id === id);
+      if (idx === -1) return;
+      const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
+      if (swapIdx < 0 || swapIdx >= sorted.length) return;
+      const copy = [...sorted];
+      const temp = copy[idx];
+      copy[idx] = copy[swapIdx];
+      copy[swapIdx] = temp;
+      const reindexed = copy.map((item, i) => ({...item, sortOrder: (i + 1) * 10}));
+      commitState((prev) => ({...prev, apps: reindexed}));
+      void postCloudAction({action: 'resetApps', apps: reindexed}).then((res) => {
         if (res.configured && res.state) {
           applyLocalState(mergeState(res.state), true);
         }
@@ -551,6 +739,12 @@ export function useEduNovaStore() {
     });
   }, [applyLocalState, commitState]);
 
+  const factoryResetAll = useCallback(async () => {
+    applyLocalState(DEFAULT_STATE, true);
+    commitSession(() => DEFAULT_SESSION);
+    await postCloudAction({action: 'replaceAll', state: DEFAULT_STATE});
+  }, [applyLocalState, commitSession]);
+
   const exportBackupJson = useCallback(() => {
     return JSON.stringify(stateRef.current, null, 2);
   }, []);
@@ -576,27 +770,40 @@ export function useEduNovaStore() {
   const currentSubmission =
     state.submissions.find((s) => s.id === session.submissionId) ?? null;
 
+  const activeMembers =
+    cloudActiveMembers !== null
+      ? Math.max(1, cloudActiveMembers)
+      : computeLocalActiveMembers(state.submissions);
+
   return {
     settings: state.settings,
     apps: state.apps,
     submissions: state.submissions,
     session,
     currentSubmission,
+    activeMembers,
     storageWarning,
     syncMode,
     lastSyncedAt,
     unlockAccess,
+    logoutSession,
     submitPayment,
+    updateSubmission,
+    bindCurrentDevice,
     manualApproveByPhone,
     resetSubmission,
     selectSubmission,
     updateSubmissionStatus,
+    resetDeviceLock,
     deleteSubmission,
     updateSettings,
     updateApp,
     addApp,
+    duplicateApp,
+    moveAppOrder,
     deleteApp,
     resetAppsToDefault,
+    factoryResetAll,
     refreshFromStorage,
     getFreshSubmissions,
     exportBackupJson,

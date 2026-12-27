@@ -1,13 +1,22 @@
-import React, {useEffect, useState} from 'react';
+import React, {useEffect, useMemo, useState} from 'react';
 import {CheckCircle2} from 'lucide-react';
+import {AccessGateView} from './components/AccessGateView';
 import {AdminPanel} from './components/AdminPanel';
 import {AppStoreView} from './components/AppStoreView';
+import {DemoModal} from './components/DemoModal';
 import {DownloadModal} from './components/DownloadModal';
 import {KeyGateModal} from './components/KeyGateModal';
+import {MaintenanceView} from './components/MaintenanceView';
+import {PaymentView} from './components/PaymentView';
+import {PendingApprovalView} from './components/PendingApprovalView';
+import {ReferModal} from './components/ReferModal';
+import {ServerPickerModal} from './components/ServerPickerModal';
+import {StatusCheckModal} from './components/StatusCheckModal';
 import {WebViewModal} from './components/WebViewModal';
 import {usePWAInstall} from './hooks/usePWAInstall';
 import {useEduNovaStore} from './store/useEduNovaStore';
-import {AppItem} from './types';
+import {AppItem, ServerLink} from './types';
+import {checkSubmissionAccess, getDeviceProfile} from './utils/deviceLock';
 import {
   consumePendingAppId,
   formatRemainingTime,
@@ -29,17 +38,32 @@ export default function App() {
     settings,
     apps,
     submissions,
+    session,
+    currentSubmission,
+    activeMembers,
     storageWarning,
     syncMode,
+    unlockAccess,
+    logoutSession,
+    submitPayment,
+    updateSubmission,
+    bindCurrentDevice,
     manualApproveByPhone,
+    resetSubmission,
+    selectSubmission,
     updateSubmissionStatus,
+    resetDeviceLock,
     deleteSubmission,
     updateSettings,
     updateApp,
     addApp,
+    duplicateApp,
+    moveAppOrder,
     deleteApp,
     resetAppsToDefault,
+    factoryResetAll,
     refreshFromStorage,
+    getFreshSubmissions,
     exportBackupJson,
     importBackupJson,
   } = useEduNovaStore();
@@ -47,9 +71,18 @@ export default function App() {
   const {isInstallable, install} = usePWAInstall();
   const [onAdminRoute, setOnAdminRoute] = useState<boolean>(() => isAdminRoute());
   const [showDownload, setShowDownload] = useState(false);
-  const [activeWebViewApp, setActiveWebViewApp] = useState<AppItem | null>(null);
+  const [showStatusModal, setShowStatusModal] = useState(false);
+  const [showDemoModal, setShowDemoModal] = useState(false);
+  const [showReferModal, setShowReferModal] = useState(false);
+  const [serverPickerApp, setServerPickerApp] = useState<AppItem | null>(null);
+  const [activeViewer, setActiveViewer] = useState<{
+    app: AppItem;
+    server?: ServerLink | null;
+  } | null>(null);
   const [lockedApp, setLockedApp] = useState<AppItem | null>(null);
   const [unlockNotice, setUnlockNotice] = useState<string | null>(null);
+
+  const device = useMemo(() => getDeviceProfile(), []);
 
   useEffect(() => {
     const syncRoute = () => setOnAdminRoute(isAdminRoute());
@@ -61,14 +94,34 @@ export default function App() {
     };
   }, []);
 
-  // Sync browser tab title when admin changes the app name
   useEffect(() => {
-    document.title = onAdminRoute
-      ? `${settings.appName} — Admin Panel`
-      : `${settings.appName} — Study App Store`;
-  }, [settings.appName, onAdminRoute]);
+    if (onAdminRoute) {
+      document.title = `${settings.appName} — Admin Panel`;
+    } else if (settings.maintenanceMode) {
+      document.title = `${settings.appName} — Under Maintenance`;
+    } else {
+      document.title = `${settings.appName} — Study Portal`;
+    }
+  }, [settings.appName, settings.maintenanceMode, onAdminRoute]);
 
-  // Auto-unlock handler when redirected back from VIP Key Generator Link (?unlock=KEY or ?key=KEY)
+  useEffect(() => {
+    if (!currentSubmission || onAdminRoute) return;
+    const check = checkSubmissionAccess(
+      currentSubmission,
+      device.deviceId,
+      settings.deviceLockEnabled
+    );
+    if (check.allowed && check.needsBind) {
+      bindCurrentDevice(currentSubmission.id);
+    }
+  }, [
+    currentSubmission,
+    device.deviceId,
+    settings.deviceLockEnabled,
+    onAdminRoute,
+    bindCurrentDevice,
+  ]);
+
   useEffect(() => {
     if (onAdminRoute || typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
@@ -76,14 +129,13 @@ export default function App() {
     if (!incomingKey) return;
 
     if (!isValidKey(incomingKey, settings)) {
-      // Wait for cloud settings if still checking
       if (syncMode === 'checking') return;
       setUnlockNotice('Invalid or expired verification key link.');
       window.setTimeout(() => setUnlockNotice(null), 4000);
       try {
         window.history.replaceState({}, '', window.location.pathname || '/');
       } catch {
-        // Ignore history error
+        // Ignore
       }
       return;
     }
@@ -99,7 +151,7 @@ export default function App() {
     try {
       window.history.replaceState({}, '', window.location.pathname || '/');
     } catch {
-      // Ignore history error
+      // Ignore
     }
 
     setUnlockNotice(`Access Unlocked! (${formatRemainingTime(expiresAt)})`);
@@ -107,9 +159,7 @@ export default function App() {
 
     if (pendingId) {
       const targetApp = apps.find((a) => a.id === pendingId);
-      if (targetApp) {
-        setActiveWebViewApp(targetApp);
-      }
+      if (targetApp) setServerPickerApp(targetApp);
     }
   }, [settings, apps, syncMode, onAdminRoute]);
 
@@ -131,12 +181,17 @@ export default function App() {
         syncMode={syncMode}
         onRefresh={refreshFromStorage}
         onManualApprove={manualApproveByPhone}
+        onUpdateSubmission={updateSubmission}
+        onResetDeviceLock={resetDeviceLock}
         onExportBackup={exportBackupJson}
         onImportBackup={importBackupJson}
+        onFactoryReset={factoryResetAll}
         onClose={handleExitAdmin}
         onUpdateSettings={updateSettings}
         onUpdateApp={updateApp}
         onAddApp={addApp}
+        onDuplicateApp={duplicateApp}
+        onMoveAppOrder={moveAppOrder}
         onDeleteApp={deleteApp}
         onResetApps={resetAppsToDefault}
         onUpdateSubmissionStatus={updateSubmissionStatus}
@@ -145,31 +200,19 @@ export default function App() {
     );
   }
 
-  const handleOpenApp = (app: AppItem) => {
-    // If Key System is enabled and this device is not unlocked yet, open the matching VIP Key Gate
-    if (settings.keySystemEnabled && !isUnlocked(settings, app.id)) {
-      setLockedApp(app);
-      return;
-    }
-    setActiveWebViewApp(app);
-  };
-
-  const handleWatchKeyTutorial = (tutorialUrl: string) => {
-    const tutorialApp: AppItem = {
-      id: 'ksl-key-tutorial',
-      name: 'KEY GUIDE VIDEO',
-      url: tutorialUrl,
-      openType: 'webview',
-      useProxy: false,
-      badgeText: 'GUIDE',
-      iconKey: 'custom',
-    };
-    setLockedApp(null);
-    setActiveWebViewApp(tutorialApp);
-  };
+  if (settings.maintenanceMode) {
+    return (
+      <MaintenanceView
+        settings={settings}
+        onRetry={refreshFromStorage}
+      />
+    );
+  }
 
   const handleDownloadClick = () => {
-    const hasCustomApk = Boolean(settings.webDownloadUrl && settings.webDownloadUrl.trim());
+    const hasCustomApk = Boolean(
+      settings.webDownloadUrl && settings.webDownloadUrl.trim()
+    );
     if (isInstallable && !hasCustomApk) {
       void install().then((installed) => {
         if (!installed) setShowDownload(true);
@@ -179,13 +222,121 @@ export default function App() {
     setShowDownload(true);
   };
 
+  // Full 3-Step Gate + Device-Lock Bot enforcement
+  if (settings.gateEnabled) {
+    if (!session.accessUnlocked) {
+      return (
+        <>
+          <AccessGateView
+            settings={settings}
+            activeMembers={activeMembers}
+            onUnlock={unlockAccess}
+            onOpenDemo={() => setShowDemoModal(true)}
+            onOpenRefer={() => setShowReferModal(true)}
+            onOpenDownload={handleDownloadClick}
+            onCheckStatus={() => setShowStatusModal(true)}
+          />
+          {showDemoModal && (
+            <DemoModal
+              apps={apps}
+              onClose={() => setShowDemoModal(false)}
+              onUnlockClick={() => setShowDemoModal(false)}
+            />
+          )}
+          {showReferModal && (
+            <ReferModal
+              settings={settings}
+              onClose={() => setShowReferModal(false)}
+            />
+          )}
+          {showStatusModal && (
+            <StatusCheckModal
+              currentSubmission={currentSubmission}
+              deviceLockEnabled={settings.deviceLockEnabled}
+              getFreshSubmissions={getFreshSubmissions}
+              onBindDevice={bindCurrentDevice}
+              onSelectSubmission={(sub) => selectSubmission(sub.id)}
+              onClose={() => setShowStatusModal(false)}
+            />
+          )}
+          {showDownload && (
+            <DownloadModal
+              settings={settings}
+              onClose={() => setShowDownload(false)}
+            />
+          )}
+        </>
+      );
+    }
+
+    if (!currentSubmission) {
+      return (
+        <PaymentView
+          settings={settings}
+          onBack={logoutSession}
+          onSubmit={submitPayment}
+        />
+      );
+    }
+
+    const accessCheck = checkSubmissionAccess(
+      currentSubmission,
+      device.deviceId,
+      settings.deviceLockEnabled
+    );
+
+    if (!accessCheck.allowed) {
+      return (
+        <PendingApprovalView
+          settings={settings}
+          submission={currentSubmission}
+          blockReason={
+            accessCheck.reason === 'device-mismatch' ||
+            accessCheck.reason === 'blocked'
+              ? accessCheck.message
+              : null
+          }
+          onRefresh={refreshFromStorage}
+          onResubmit={resetSubmission}
+          onLogout={logoutSession}
+        />
+      );
+    }
+  }
+
+  const handleOpenApp = (app: AppItem) => {
+    if (settings.keySystemEnabled && !isUnlocked(settings, app.id)) {
+      setLockedApp(app);
+      return;
+    }
+    setServerPickerApp(app);
+  };
+
+  const handleWatchKeyTutorial = (tutorialUrl: string) => {
+    const tutorialApp: AppItem = {
+      id: 'ksl-key-tutorial',
+      name: 'KEY GUIDE VIDEO',
+      url: tutorialUrl,
+      openType: 'webview',
+      viewerMode: 'video',
+      useProxy: false,
+      badgeText: 'GUIDE',
+      iconKey: 'custom',
+    };
+    setLockedApp(null);
+    setActiveViewer({app: tutorialApp, server: {id: 'guide', label: 'Guide', url: tutorialUrl}});
+  };
+
   return (
     <>
       <AppStoreView
         settings={settings}
         apps={apps}
+        currentSubmission={currentSubmission}
         onOpenApp={handleOpenApp}
-        onOpenDownload={handleDownloadClick}
+        onOpenRefer={() => setShowReferModal(true)}
+        onRefresh={() => void refreshFromStorage()}
+        onLogout={logoutSession}
       />
 
       {unlockNotice && (
@@ -207,6 +358,13 @@ export default function App() {
         </div>
       )}
 
+      {showReferModal && (
+        <ReferModal
+          settings={settings}
+          onClose={() => setShowReferModal(false)}
+        />
+      )}
+
       {lockedApp && (
         <KeyGateModal
           app={lockedApp}
@@ -220,19 +378,32 @@ export default function App() {
                 : `Access Unlocked! (${formatRemainingTime(expiresAt)})`
             );
             window.setTimeout(() => setUnlockNotice(null), 4000);
-            setActiveWebViewApp(target);
+            setServerPickerApp(target);
           }}
           onWatchTutorial={handleWatchKeyTutorial}
           onClose={() => setLockedApp(null)}
         />
       )}
 
-      {activeWebViewApp && (
+      {serverPickerApp && (
+        <ServerPickerModal
+          app={serverPickerApp}
+          onSelectServer={(server) => {
+            const target = serverPickerApp;
+            setServerPickerApp(null);
+            setActiveViewer({app: target, server});
+          }}
+          onClose={() => setServerPickerApp(null)}
+        />
+      )}
+
+      {activeViewer && (
         <WebViewModal
-          app={activeWebViewApp}
+          app={activeViewer.app}
+          server={activeViewer.server}
           settings={settings}
           syncMode={syncMode}
-          onClose={() => setActiveWebViewApp(null)}
+          onClose={() => setActiveViewer(null)}
         />
       )}
 

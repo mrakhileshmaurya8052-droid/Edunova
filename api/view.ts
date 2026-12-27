@@ -1,29 +1,32 @@
 /**
  * Vercel Serverless Hidden Proxy Endpoint for Khatu Shyam Learning.
  *
- * Security & performance model:
- *  - Looks up target URLs STRICTLY by `appId` from the app's own Redis/KV store
- *    (never accepts arbitrary `?url=` parameters from callers).
- *  - Warm in-memory caches for app map (30s) and safe DNS results (5m) cut
- *    repeat proxy latency drastically while maintaining full SSRF protection.
- *  - Validates every target URL and redirect hop against http/https schemes and
- *    blocks loopback, private, link-local, and metadata IP ranges via DNS lookup.
- *  - Strips upstream framing/cookie headers, injects safe `<base href>`, and sets
- *    `frame-ancestors 'self'` so only this app can embed the response.
- *  - Paired with a sandboxed iframe WITHOUT `allow-same-origin` on the client so
- *    third-party scripts cannot access this app's localStorage or APIs.
+ * Security & link-protection model:
+ *  - Looks up target URLs STRICTLY by `appId` (and optional `serverId`) from the
+ *    app's own Redis/KV store (never accepts arbitrary `?url=` parameters).
+ *  - Blocks SSRF via http/https check and private/loopback/metadata IP filtering.
+ *  - Injects `<base href>`, removes upstream framing headers, AND when
+ *    `blockSocialLinks` is enabled (default ON), visually dims and intercepts
+ *    Telegram / WhatsApp / Discord community links inside proxied apps, notifying
+ *    the parent WebViewModal to show the blocked-link toast.
  */
 import dns from 'node:dns/promises';
 import net from 'node:net';
 
 const STATE_KEY = 'edunova_cloud_state_v1';
 const MAX_REDIRECTS = 3;
-const MAX_BYTES = 4 * 1024 * 1024; // 4 MB cap (under Vercel 4.5 MB limit)
+const MAX_BYTES = 4 * 1024 * 1024;
 const FETCH_TIMEOUT_MS = 8000;
 const APPS_CACHE_TTL_MS = 10_000;
 const DNS_CACHE_TTL_MS = 5 * 60_000;
 
-let appsCache: {map: Map<string, string>; expiresAt: number} | null = null;
+interface CachedLookup {
+  urlMap: Map<string, string>;
+  blockSocialLinks: boolean;
+  expiresAt: number;
+}
+
+let appsCache: CachedLookup | null = null;
 const dnsCache = new Map<string, {safe: boolean; expiresAt: number}>();
 
 interface ReqLike {
@@ -39,13 +42,21 @@ interface ResLike {
   setHeader: (name: string, value: string) => void;
 }
 
+interface StoredServer {
+  id?: string;
+  url?: string;
+}
+
 interface StoredApp {
   id?: string;
   url?: string;
-  useProxy?: boolean;
+  servers?: StoredServer[];
 }
 
 interface StoredState {
+  settings?: {
+    blockSocialLinks?: boolean;
+  };
   apps?: StoredApp[];
 }
 
@@ -74,15 +85,21 @@ function safeParseState(raw: unknown): StoredState | null {
   return current as StoredState;
 }
 
-async function lookupAppUrl(
+async function lookupTarget(
   config: {url: string; token: string},
   appId: string,
+  serverId: string,
   bypassCache = false
-): Promise<string | null> {
+): Promise<{url: string | null; blockSocialLinks: boolean}> {
   const now = Date.now();
+  const compositeKey = serverId ? `${appId}::${serverId}` : appId;
+
   if (!bypassCache && appsCache && appsCache.expiresAt > now) {
-    const cached = appsCache.map.get(appId);
-    if (cached) return cached;
+    const cached =
+      appsCache.urlMap.get(compositeKey) ?? appsCache.urlMap.get(appId) ?? null;
+    if (cached) {
+      return {url: cached, blockSocialLinks: appsCache.blockSocialLinks};
+    }
   }
 
   const resp = await fetch(config.url, {
@@ -93,21 +110,33 @@ async function lookupAppUrl(
     },
     body: JSON.stringify(['GET', STATE_KEY]),
   });
-  if (!resp.ok) return null;
+  if (!resp.ok) return {url: null, blockSocialLinks: true};
   const data = (await resp.json()) as {result?: unknown; error?: string};
-  if (data.error || !data.result) return null;
+  if (data.error || !data.result) return {url: null, blockSocialLinks: true};
   const state = safeParseState(data.result);
   const apps = Array.isArray(state?.apps) ? state.apps : [];
+  const blockSocialLinks = state?.settings?.blockSocialLinks !== false;
 
-  const nextMap = new Map<string, string>();
+  const urlMap = new Map<string, string>();
   for (const app of apps) {
-    if (app && typeof app.id === 'string' && typeof app.url === 'string') {
-      const trimmed = app.url.trim();
-      if (trimmed) nextMap.set(app.id, trimmed);
+    if (app && typeof app.id === 'string') {
+      if (typeof app.url === 'string' && app.url.trim()) {
+        urlMap.set(app.id, app.url.trim());
+      }
+      if (Array.isArray(app.servers)) {
+        for (const srv of app.servers) {
+          if (srv && typeof srv.id === 'string' && typeof srv.url === 'string' && srv.url.trim()) {
+            urlMap.set(`${app.id}::${srv.id}`, srv.url.trim());
+          }
+        }
+      }
     }
   }
-  appsCache = {map: nextMap, expiresAt: now + APPS_CACHE_TTL_MS};
-  return nextMap.get(appId) ?? null;
+  appsCache = {urlMap, blockSocialLinks, expiresAt: now + APPS_CACHE_TTL_MS};
+  return {
+    url: urlMap.get(compositeKey) ?? urlMap.get(appId) ?? null,
+    blockSocialLinks,
+  };
 }
 
 function normalizeHttpUrl(raw: string): string | null {
@@ -119,12 +148,8 @@ function normalizeHttpUrl(raw: string): string | null {
     : `https://${trimmed}`;
   try {
     const parsed = new URL(withScheme);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return null;
-    }
-    if (parsed.username || parsed.password) {
-      return null;
-    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
     return parsed.toString();
   } catch {
     return null;
@@ -138,25 +163,25 @@ function isBlockedIpv4(ip: string): boolean {
   }
   const [a, b] = parts;
   if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 169 && b === 254) return true; // link-local & cloud metadata
-  if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
-  if (a === 192 && b === 168) return true; // RFC1918
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-  if (a >= 224) return true; // multicast / reserved
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a >= 224) return true;
   return false;
 }
 
 function isBlockedIpv6(ip: string): boolean {
   const lower = ip.toLowerCase();
   if (lower === '::' || lower === '::1') return true;
-  if (lower.startsWith('fc') || lower.startsWith('fd')) return true; // ULA
+  if (lower.startsWith('fc') || lower.startsWith('fd')) return true;
   if (
     lower.startsWith('fe8') ||
     lower.startsWith('fe9') ||
     lower.startsWith('fea') ||
     lower.startsWith('feb')
   ) {
-    return true; // link-local
+    return true;
   }
   if (lower.startsWith('::ffff:')) {
     const mapped = lower.slice(7);
@@ -175,9 +200,7 @@ function isBlockedIp(ip: string): boolean {
 
 async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
   const normalized = normalizeHttpUrl(rawUrl);
-  if (!normalized) {
-    throw new Error('Blocked URL scheme');
-  }
+  if (!normalized) throw new Error('Blocked URL scheme');
   const parsed = new URL(normalized);
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
 
@@ -198,15 +221,11 @@ async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
   }
 
   const records = await dns.lookup(host, {all: true, verbatim: true});
-  if (!records.length) {
-    throw new Error('Host lookup failed');
-  }
+  if (!records.length) throw new Error('Host lookup failed');
   const safe = records.every((rec) => !isBlockedIp(rec.address));
   if (dnsCache.size > 200) dnsCache.clear();
   dnsCache.set(host, {safe, expiresAt: now + DNS_CACHE_TTL_MS});
-  if (!safe) {
-    throw new Error('Blocked private destination');
-  }
+  if (!safe) throw new Error('Blocked private destination');
   return parsed;
 }
 
@@ -237,9 +256,7 @@ async function fetchWithSafeRedirects(initialUrl: string): Promise<{
 
       if (response.status >= 300 && response.status < 400) {
         const loc = response.headers.get('location');
-        if (!loc || hop === MAX_REDIRECTS) {
-          throw new Error('Too many redirects');
-        }
+        if (!loc || hop === MAX_REDIRECTS) throw new Error('Too many redirects');
         currentUrl = new URL(loc, parsed).toString();
         continue;
       }
@@ -261,11 +278,90 @@ function escapeHtmlAttr(value: string): string {
     .replace(/>/g, '&gt;');
 }
 
-function injectBaseTag(html: string, finalUrl: URL): string {
-  const safeBase = escapeHtmlAttr(finalUrl.toString());
-  const injection = `<base href="${safeBase}" /><meta name="referrer" content="no-referrer" />`;
+const SOCIAL_BLOCKER_SNIPPET = `<style id="ksl-social-guard-css">
+a[href*="t.me" i],
+a[href*="telegram." i],
+a[href^="tg:" i],
+a[href*="wa.me" i],
+a[href*="whatsapp." i],
+a[href^="whatsapp:" i],
+a[href*="discord.gg" i],
+a[href*="discord.com/invite" i],
+[data-ksl-blocked="1"] {
+  opacity: 0.45 !important;
+  filter: grayscale(0.75) !important;
+  cursor: not-allowed !important;
+}
+</style>
+<script id="ksl-social-guard-js">
+(function(){
+  var BLOCK_RE = /(^|\/\/|\.|\/)(t\.me|telegram\.me|telegram\.dog|telegram\.org|wa\.me|whatsapp\.com|chat\.whatsapp\.com|api\.whatsapp\.com|discord\.gg|discord\.com\/invite)(\/|$|\?|#)|^(tg|whatsapp):/i;
+  var TEXT_RE = /(join\s+telegram|join\s+whatsapp|telegram\s+channel|whatsapp\s+group|telegram\s+group|whatsapp\s+channel|join\s+community)/i;
+  function notify(){
+    try { window.parent.postMessage({type:'ksl-social-blocked'}, '*'); } catch(e){}
+  }
+  function isBlockedUrl(u){
+    return typeof u === 'string' && BLOCK_RE.test(u.trim());
+  }
+  function isBlockedEl(el){
+    if (!el || !el.getAttribute) return false;
+    var href = el.getAttribute('href') || '';
+    if (isBlockedUrl(href)) return true;
+    var onclick = el.getAttribute('onclick') || '';
+    if (isBlockedUrl(onclick)) return true;
+    var txt = (el.textContent || '').trim();
+    if (txt.length <= 42 && TEXT_RE.test(txt)) return true;
+    return false;
+  }
+  function mark(){
+    try {
+      var nodes = document.querySelectorAll('a, button, [role="button"]');
+      for (var i = 0; i < nodes.length; i++) {
+        if (isBlockedEl(nodes[i])) {
+          nodes[i].setAttribute('data-ksl-blocked', '1');
+        }
+      }
+    } catch(e){}
+  }
+  document.addEventListener('click', function(ev){
+    var target = ev.target;
+    while (target && target !== document) {
+      if (isBlockedEl(target)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+        notify();
+        return false;
+      }
+      target = target.parentNode;
+    }
+  }, true);
+  var origOpen = window.open;
+  window.open = function(url){
+    if (isBlockedUrl(String(url || ''))) {
+      notify();
+      return null;
+    }
+    return origOpen ? origOpen.apply(window, arguments) : null;
+  };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', mark);
+  } else {
+    mark();
+  }
+  setInterval(mark, 1500);
+})();
+</script>`;
 
-  // Strip upstream frame-busting CSP meta tags when present
+function injectBaseTag(
+  html: string,
+  finalUrl: URL,
+  blockSocialLinks: boolean
+): string {
+  const safeBase = escapeHtmlAttr(finalUrl.toString());
+  const guard = blockSocialLinks ? SOCIAL_BLOCKER_SNIPPET : '';
+  const injection = `<base href="${safeBase}" /><meta name="referrer" content="no-referrer" />${guard}`;
+
   const cleaned = html.replace(
     /<meta[^>]+http-equiv=["']?content-security-policy["']?[^>]*>/gi,
     ''
@@ -357,11 +453,16 @@ export default async function handler(req: ReqLike, res: ResLike) {
   }
 
   const appId = getQueryParam(req, 'id');
+  const serverId = getQueryParam(req, 'server');
   const checkOnly = getQueryParam(req, 'check') === '1';
   const fresh = getQueryParam(req, 'fresh') === '1';
 
   if (!appId || !/^[a-zA-Z0-9_-]{1,80}$/.test(appId)) {
     res.status(400).json({available: false, error: 'Invalid app id'});
+    return;
+  }
+  if (serverId && !/^[a-zA-Z0-9_-]{1,80}$/.test(serverId)) {
+    res.status(400).json({available: false, error: 'Invalid server id'});
     return;
   }
 
@@ -376,7 +477,12 @@ export default async function handler(req: ReqLike, res: ResLike) {
   }
 
   try {
-    const targetUrl = await lookupAppUrl(config, appId, fresh);
+    const {url: targetUrl, blockSocialLinks} = await lookupTarget(
+      config,
+      appId,
+      serverId,
+      fresh
+    );
     if (!targetUrl) {
       if (checkOnly) {
         res.status(200).json({available: false, reason: 'app_not_found'});
@@ -404,7 +510,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
         .send(
           renderProxyNoticeHtml(
             'Large Page Detected',
-            'This page is larger than the proxy limit. Tap the Proxy button in the top bar to switch to Direct mode.'
+            'This page is larger than the proxy limit. Switch to Direct mode to open it.'
           )
         );
       return;
@@ -418,7 +524,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
         .send(
           renderProxyNoticeHtml(
             'Large Page Detected',
-            'This page is larger than the proxy limit. Tap the Proxy button in the top bar to switch to Direct mode.'
+            'This page is larger than the proxy limit. Switch to Direct mode to open it.'
           )
         );
       return;
@@ -437,7 +543,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
       } catch {
         rawHtml = new TextDecoder('utf-8').decode(arrayBuf);
       }
-      const rewritten = injectBaseTag(rawHtml, finalUrl);
+      const rewritten = injectBaseTag(rawHtml, finalUrl, blockSocialLinks);
       applySecurityHeaders(res, 'no-store');
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.status(response.status >= 400 ? response.status : 200).send(rewritten);
@@ -465,7 +571,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
       .send(
         renderProxyNoticeHtml(
           'Switch to Direct Mode',
-          'This link format works best directly. Tap the Proxy button in the top bar to switch to Direct Hidden mode.'
+          'This link format works best directly. Try reloading in Direct Hidden mode.'
         )
       );
   } catch {
@@ -479,7 +585,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
       .send(
         renderProxyNoticeHtml(
           'Unable to Open in Proxy Mode',
-          'This website did not respond inside Proxy mode. Tap the Proxy button in the top bar to try Direct Hidden mode, or tap Reload.'
+          'This website did not respond inside Proxy mode. Tap Reload or switch to Direct mode.'
         )
       );
   }

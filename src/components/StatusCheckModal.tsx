@@ -1,210 +1,227 @@
-import React, {useState} from 'react';
+import React, {useMemo, useState} from 'react';
 import {
-  ArrowRight,
+  ArrowLeft,
   CheckCircle2,
   Clock,
+  Loader2,
   Phone,
-  RefreshCw,
   Search,
-  X,
+  ShieldAlert,
   XCircle,
 } from 'lucide-react';
 import {PaymentSubmission} from '../types';
-import {formatShortDate, normalizePhoneDigits} from '../utils/image';
+import {checkSubmissionAccess, getDeviceProfile} from '../utils/deviceLock';
+import {normalizePhoneDigits} from '../utils/image';
 
 interface StatusCheckModalProps {
   currentSubmission: PaymentSubmission | null;
+  deviceLockEnabled: boolean;
   getFreshSubmissions: () => Promise<PaymentSubmission[]>;
+  onBindDevice: (id: string) => void;
   onSelectSubmission: (submission: PaymentSubmission) => void;
   onClose: () => void;
 }
 
 export const StatusCheckModal: React.FC<StatusCheckModalProps> = ({
   currentSubmission,
+  deviceLockEnabled,
   getFreshSubmissions,
+  onBindDevice,
   onSelectSubmission,
   onClose,
 }) => {
-  const [phoneInput, setPhoneInput] = useState(currentSubmission?.phone ?? '');
-  const [result, setResult] = useState<PaymentSubmission | null>(currentSubmission);
-  const [searched, setSearched] = useState(Boolean(currentSubmission));
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [phone, setPhone] = useState(
+    currentSubmission ? normalizePhoneDigits(currentSubmission.phone) : ''
+  );
+  const [checking, setChecking] = useState(false);
+  const [result, setResult] = useState<{
+    kind: 'approved' | 'pending' | 'rejected' | 'blocked' | 'mismatch' | 'not-found';
+    message: string;
+    name?: string;
+  } | null>(null);
 
-  const runLookup = async (rawPhone: string) => {
-    const cleaned = normalizePhoneDigits(rawPhone);
-    if (cleaned.length < 10) {
-      setError('Please enter your 10-digit mobile number.');
+  const device = useMemo(() => getDeviceProfile(), []);
+
+  const handleCheck = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const digits = normalizePhoneDigits(phone);
+    if (digits.length !== 10) {
+      setResult({
+        kind: 'not-found',
+        message: 'Kripya sahi 10-digit registered mobile number enter karein.',
+      });
       return;
     }
-    setError(null);
-    setLoading(true);
-    try {
-      const freshList = await getFreshSubmissions();
-      const matched =
-        freshList.find((item) => normalizePhoneDigits(item.phone) === cleaned) ?? null;
-      setResult(matched);
-      setSearched(true);
-    } finally {
-      setLoading(false);
+
+    setChecking(true);
+    setResult(null);
+    const list = await getFreshSubmissions();
+    setChecking(false);
+
+    const matched = list.find(
+      (s) => normalizePhoneDigits(s.phone) === digits
+    );
+
+    if (!matched) {
+      setResult({
+        kind: 'not-found',
+        message: 'Is mobile number se koi payment request nahi mila.',
+      });
+      return;
     }
-  };
 
-  const handleLookup = (e: React.FormEvent) => {
-    e.preventDefault();
-    void runLookup(phoneInput);
-  };
+    const access = checkSubmissionAccess(
+      matched,
+      device.deviceId,
+      deviceLockEnabled
+    );
 
-  const handleOpenMatched = (sub: PaymentSubmission) => {
-    onSelectSubmission(sub);
-    onClose();
+    if (access.allowed) {
+      if (access.needsBind) {
+        onBindDevice(matched.id);
+      }
+      setResult({
+        kind: 'approved',
+        name: matched.name,
+        message: 'Approved! Store open ho raha hai...',
+      });
+      window.setTimeout(() => {
+        onSelectSubmission(matched);
+        onClose();
+      }, 500);
+      return;
+    }
+
+    if (access.reason === 'blocked') {
+      setResult({kind: 'blocked', name: matched.name, message: access.message});
+      return;
+    }
+    if (access.reason === 'device-mismatch') {
+      setResult({kind: 'mismatch', name: matched.name, message: access.message});
+      return;
+    }
+    if (access.reason === 'rejected') {
+      setResult({kind: 'rejected', name: matched.name, message: access.message});
+      return;
+    }
+
+    setResult({kind: 'pending', name: matched.name, message: access.message});
   };
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-[#090806] text-white flex flex-col overflow-y-auto"
       role="dialog"
       aria-modal="true"
-      aria-label="Check My Status"
+      aria-label="Check Status"
     >
-      <div className="w-full max-w-md nova-store-card rounded-3xl p-5 sm:p-6 relative">
+      {/* Warm Golden Ambient Halo matching Video 1 (0:05–0:06, 0:48–0:53) */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0 bg-[radial-gradient(ellipse_85%_48%_at_50%_40%,rgba(245,158,11,0.22)_0%,rgba(120,53,15,0.08)_46%,rgba(9,8,6,0)_78%)]"
+      />
+
+      <div className="relative z-10 w-full max-w-md mx-auto px-5 pt-5 pb-10 flex-1 flex flex-col">
         <button
           type="button"
           onClick={onClose}
-          aria-label="Close status checker"
-          className="absolute top-4 right-4 min-w-[38px] min-h-[38px] rounded-xl bg-white/10 hover:bg-white/20 text-slate-200 flex items-center justify-center cursor-pointer"
+          className="self-start min-h-[38px] px-4 rounded-full bg-white/10 hover:bg-white/16 border border-white/12 text-xs font-bold text-white flex items-center gap-1.5 cursor-pointer"
         >
-          <X className="w-4 h-4" />
+          <ArrowLeft className="w-3.5 h-3.5" />
+          <span>Back</span>
         </button>
 
-        <h2 className="font-display text-xl font-extrabold text-white uppercase tracking-wide pr-10">
-          Check My Status
-        </h2>
-        <p className="text-xs text-amber-100/75 mt-1">
-          Enter your registered mobile number to check payment approval status.
-        </p>
-
-        <form onSubmit={handleLookup} className="mt-4 flex gap-2">
-          <div className="relative flex-1 min-w-0">
-            <Phone className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="tel"
-              value={phoneInput}
-              onChange={(e) => {
-                setPhoneInput(e.target.value);
-                if (error) setError(null);
-              }}
-              placeholder="10-digit mobile number"
-              autoFocus
-              className="w-full h-11 rounded-xl bg-[#090d1a] border border-sky-400/35 pl-10 pr-3 text-sm text-white tabular-nums placeholder:text-slate-400 focus:outline-none focus:border-amber-400"
-            />
+        <div className="flex-1 flex flex-col items-center justify-center py-8">
+          {/* Glowing White Search Circle */}
+          <div className="w-20 h-20 rounded-full bg-white shadow-[0_0_55px_rgba(255,255,255,0.35)] flex items-center justify-center mb-6">
+            <Search className="w-8 h-8 text-amber-500" strokeWidth={2.5} />
           </div>
-          <button
-            type="submit"
-            disabled={loading}
-            className="h-11 px-4 rounded-xl nova-open-btn text-white text-xs font-bold uppercase tracking-wide flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-70"
-          >
-            {loading ? (
-              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Search className="w-3.5 h-3.5" />
-            )}
-            Check
-          </button>
-        </form>
 
-        {error && (
-          <p className="mt-2.5 text-xs font-medium text-rose-400" role="alert">
-            {error}
+          <h2 className="font-display text-3xl font-extrabold text-white text-center">
+            Check Status
+          </h2>
+          <p className="text-sm text-amber-100/75 text-center mt-1.5 mb-7">
+            Enter your registered mobile number
           </p>
-        )}
 
-        {searched && (
-          <div className="mt-5">
-            {result ? (
-              <div className="rounded-2xl bg-[#070b18]/90 border border-amber-400/30 p-4 space-y-3.5">
-                <div className="flex items-start gap-3">
-                  <div className="w-10 h-10 rounded-full flex items-center justify-center shrink-0 bg-white/5 border border-white/10">
-                    {result.status === 'approved' ? (
-                      <CheckCircle2 className="w-5 h-5 text-emerald-400" />
-                    ) : result.status === 'rejected' ? (
-                      <XCircle className="w-5 h-5 text-rose-400" />
-                    ) : (
-                      <Clock className="w-5 h-5 text-amber-300" />
-                    )}
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <p className="text-sm font-bold text-white truncate">{result.name}</p>
-                    <p className="text-xs text-sky-300 font-mono tabular-nums">
-                      {result.phone}
-                    </p>
-                    <p className="text-xs text-slate-400 mt-1">
-                      Submitted {formatShortDate(result.submittedAt)}
-                    </p>
-                  </div>
-                </div>
+          {/* Elevated Card with Dark Input */}
+          <form
+            onSubmit={(e) => void handleCheck(e)}
+            className="w-full rounded-[26px] bg-white/95 p-5 shadow-[0_24px_70px_rgba(0,0,0,0.65)] space-y-4"
+          >
+            <div>
+              <label className="block text-[11px] font-extrabold tracking-[0.12em] text-slate-600 uppercase mb-2">
+                Mobile Number
+              </label>
+              <div className="flex items-center gap-2.5 rounded-2xl bg-[#110e0a] border border-amber-500/35 px-3.5 min-h-[52px]">
+                <Phone className="w-4 h-4 text-amber-400 shrink-0" />
+                <input
+                  type="tel"
+                  inputMode="numeric"
+                  maxLength={10}
+                  value={phone}
+                  onChange={(e) =>
+                    setPhone(e.target.value.replace(/\D/g, '').slice(0, 10))
+                  }
+                  placeholder="10-digit mobile number"
+                  autoFocus
+                  className="flex-1 min-w-0 bg-transparent text-base font-bold text-white placeholder:text-slate-500 outline-none font-mono"
+                />
+              </div>
+            </div>
 
-                <div className="rounded-xl px-3 py-2 text-xs font-semibold flex items-center justify-between bg-white/5">
-                  <span className="text-slate-300">Current Status</span>
-                  <span
-                    className={
-                      result.status === 'approved'
-                        ? 'text-emerald-400 uppercase'
-                        : result.status === 'rejected'
-                        ? 'text-rose-400 uppercase'
-                        : 'text-amber-300 uppercase'
-                    }
-                  >
-                    {result.status === 'approved'
-                      ? 'Approved'
-                      : result.status === 'rejected'
-                      ? 'Rejected'
-                      : 'Pending Approval'}
-                  </span>
-                </div>
+            <button
+              type="submit"
+              disabled={checking}
+              className="w-full min-h-[52px] rounded-2xl bg-gradient-to-r from-amber-300 via-amber-400 to-orange-500 hover:brightness-105 text-slate-950 font-display text-sm font-extrabold flex items-center justify-center gap-2 cursor-pointer shadow-[0_10px_24px_-8px_rgba(245,158,11,0.75)] disabled:opacity-65"
+            >
+              {checking ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Checking...</span>
+                </>
+              ) : (
+                <>
+                  <Search className="w-4 h-4" strokeWidth={2.5} />
+                  <span>Check My Status</span>
+                </>
+              )}
+            </button>
+          </form>
 
-                {result.status === 'approved' ? (
-                  <button
-                    type="button"
-                    onClick={() => handleOpenMatched(result)}
-                    className="w-full h-11 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold uppercase tracking-wider flex items-center justify-center gap-2 transition-colors cursor-pointer"
-                  >
-                    Open App Store
-                    <ArrowRight className="w-4 h-4" />
-                  </button>
-                ) : (
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      onClick={() => handleOpenMatched(result)}
-                      className="flex-1 h-10 rounded-xl nova-open-btn text-white text-xs font-bold uppercase tracking-wide cursor-pointer"
-                    >
-                      View Status Page
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void runLookup(phoneInput)}
-                      disabled={loading}
-                      aria-label="Refresh status"
-                      className="h-10 w-10 rounded-xl bg-white/10 hover:bg-white/20 text-slate-200 flex items-center justify-center cursor-pointer disabled:opacity-60"
-                    >
-                      <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-                    </button>
-                  </div>
+          {result && (
+            <div
+              role="status"
+              className={`w-full mt-4 rounded-2xl border p-3.5 flex items-start gap-2.5 text-xs font-semibold ${
+                result.kind === 'approved'
+                  ? 'bg-emerald-950/80 border-emerald-400/45 text-emerald-100'
+                  : result.kind === 'pending'
+                    ? 'bg-amber-950/80 border-amber-400/45 text-amber-100'
+                    : 'bg-rose-950/80 border-rose-400/45 text-rose-100'
+              }`}
+            >
+              {result.kind === 'approved' ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+              ) : result.kind === 'pending' ? (
+                <Clock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              ) : result.kind === 'mismatch' || result.kind === 'blocked' ? (
+                <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+              ) : (
+                <XCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+              )}
+              <div>
+                {result.name && (
+                  <p className="font-extrabold text-white mb-0.5">{result.name}</p>
                 )}
+                <p className="leading-relaxed">{result.message}</p>
               </div>
-            ) : (
-              <div className="rounded-2xl bg-[#070b18]/85 border border-slate-700/70 p-4 text-center">
-                <p className="text-sm font-semibold text-slate-200">
-                  No submission found
-                </p>
-                <p className="text-xs text-slate-400 mt-1">
-                  Check your mobile number or enter the access code to submit your payment proof.
-                </p>
-              </div>
-            )}
-          </div>
-        )}
+            </div>
+          )}
+
+          <p className="text-[11px] font-mono text-amber-200/50 mt-5 text-center">
+            Device ID: {device.deviceId}
+          </p>
+        </div>
       </div>
     </div>
   );

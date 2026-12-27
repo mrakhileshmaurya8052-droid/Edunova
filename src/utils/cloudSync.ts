@@ -3,12 +3,15 @@ import {AppItem, ApprovalStatus, EduNovaSettings, EduNovaState, PaymentSubmissio
 export interface CloudResponse {
   configured: boolean;
   state: Partial<EduNovaState> | null;
+  activeMembers?: number | null;
   error?: string;
 }
 
 export type CloudAction =
+  | {action: 'heartbeat'; deviceId: string}
   | {action: 'submitPayment'; submission: PaymentSubmission}
   | {action: 'updateSubmissionStatus'; id: string; status: ApprovalStatus}
+  | {action: 'updateSubmission'; id: string; patch: Partial<PaymentSubmission>}
   | {action: 'deleteSubmission'; id: string}
   | {action: 'updateSettings'; settings: Partial<EduNovaSettings>}
   | {action: 'updateApp'; id: string; app: Partial<AppItem>}

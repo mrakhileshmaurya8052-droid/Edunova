@@ -1,5 +1,6 @@
 /**
- * Vercel Serverless Function for cross-device EduNova sync.
+ * Vercel Serverless Function for cross-device Khatu Shyam Learning sync
+ * and real-time active members presence count.
  * Compatible with BOTH Vercel KV and Upstash Redis REST env vars:
  *   KV_REST_API_URL & KV_REST_API_TOKEN
  *   OR
@@ -7,6 +8,8 @@
  */
 
 const STATE_KEY = 'edunova_cloud_state_v1';
+const PRESENCE_KEY = 'ksl_active_presence_v1';
+const ACTIVE_WINDOW_MS = 3 * 60 * 1000; // 3 minutes live window
 
 interface ReqLike {
   method?: string;
@@ -35,10 +38,9 @@ function getRedisConfig(): {url: string; token: string} | null {
   return {url: url.replace(/\/+$/, ''), token};
 }
 
-function safeParseObject(raw: unknown): StoredState | null {
+function safeParseJson<T>(raw: unknown): T | null {
   if (!raw) return null;
   let current: unknown = raw;
-  // Guard against double-encoded JSON strings from older writes
   for (let i = 0; i < 3; i++) {
     if (typeof current === 'string') {
       current = JSON.parse(current);
@@ -49,7 +51,12 @@ function safeParseObject(raw: unknown): StoredState | null {
   if (!current || typeof current !== 'object' || Array.isArray(current)) {
     return null;
   }
-  const obj = current as Partial<StoredState>;
+  return current as T;
+}
+
+function safeParseObject(raw: unknown): StoredState | null {
+  const obj = safeParseJson<Partial<StoredState>>(raw);
+  if (!obj) return null;
   return {
     settings:
       obj.settings && typeof obj.settings === 'object' ? obj.settings : {},
@@ -85,9 +92,38 @@ async function redisGet(config: {url: string; token: string}, key: string) {
 async function redisSet(
   config: {url: string; token: string},
   key: string,
-  value: StoredState
+  value: unknown
 ) {
   await redisCommand(config, ['SET', key, JSON.stringify(value)]);
+}
+
+function prunePresence(
+  rawMap: Record<string, number> | null,
+  now: number
+): Record<string, number> {
+  const next: Record<string, number> = {};
+  if (!rawMap) return next;
+  const cutoff = now - ACTIVE_WINDOW_MS;
+  for (const [k, ts] of Object.entries(rawMap)) {
+    if (typeof ts === 'number' && ts >= cutoff && /^[a-zA-Z0-9_-]{3,64}$/.test(k)) {
+      next[k] = ts;
+    }
+  }
+  return next;
+}
+
+async function getActiveMembersCount(
+  config: {url: string; token: string},
+  state: StoredState | null
+): Promise<number> {
+  const now = Date.now();
+  const data = await redisCommand(config, ['GET', PRESENCE_KEY]);
+  const map = prunePresence(safeParseJson<Record<string, number>>(data.result), now);
+  const approvedCount = Array.isArray(state?.submissions)
+    ? state.submissions.filter((s) => s.status === 'approved' && !s.blocked).length
+    : 0;
+  // Return unique live presence count merged with approved member count (never inflates artificially)
+  return Math.max(Object.keys(map).length, approvedCount);
 }
 
 function setCorsHeaders(res: ResLike) {
@@ -107,14 +143,22 @@ export default async function handler(req: ReqLike, res: ResLike) {
 
   const config = getRedisConfig();
   if (!config) {
-    res.status(200).json({configured: false, state: null});
+    res.status(200).json({configured: false, state: null, activeMembers: null});
     return;
   }
 
   try {
     if (req.method === 'GET') {
       const state = await redisGet(config, STATE_KEY);
-      res.status(200).json({configured: true, state});
+      let activeMembers = 0;
+      try {
+        activeMembers = await getActiveMembersCount(config, state);
+      } catch {
+        activeMembers = Array.isArray(state?.submissions)
+          ? state.submissions.filter((s) => s.status === 'approved' && !s.blocked).length
+          : 0;
+      }
+      res.status(200).json({configured: true, state, activeMembers});
       return;
     }
 
@@ -126,11 +170,35 @@ export default async function handler(req: ReqLike, res: ResLike) {
         state?: StoredState;
         submission?: Record<string, unknown>;
         id?: string;
+        deviceId?: string;
         status?: string;
         settings?: Record<string, unknown>;
         app?: Record<string, unknown>;
         apps?: Array<Record<string, unknown>>;
       };
+
+      // Lightweight live presence ping without touching main state
+      if (body.action === 'heartbeat') {
+        const now = Date.now();
+        const rawDev = typeof body.deviceId === 'string' ? body.deviceId.trim() : '';
+        const safeDev = /^[a-zA-Z0-9_-]{3,64}$/.test(rawDev) ? rawDev : '';
+        const presData = await redisCommand(config, ['GET', PRESENCE_KEY]);
+        const nextMap = prunePresence(
+          safeParseJson<Record<string, number>>(presData.result),
+          now
+        );
+        if (safeDev) {
+          nextMap[safeDev] = now;
+          await redisSet(config, PRESENCE_KEY, nextMap);
+        }
+        const existing = await redisGet(config, STATE_KEY);
+        const approvedCount = Array.isArray(existing?.submissions)
+          ? existing.submissions.filter((s) => s.status === 'approved' && !s.blocked).length
+          : 0;
+        const activeMembers = Math.max(Object.keys(nextMap).length, approvedCount);
+        res.status(200).json({configured: true, ok: true, activeMembers});
+        return;
+      }
 
       const existing: StoredState = (await redisGet(config, STATE_KEY)) ?? {
         settings: {},
@@ -164,6 +232,18 @@ export default async function handler(req: ReqLike, res: ResLike) {
                       reviewedAt: new Date().toISOString(),
                     }
                   : s
+              ),
+            };
+          }
+          break;
+        }
+        case 'updateSubmission': {
+          const patch = (body as {patch?: Record<string, unknown>}).patch;
+          if (body.id && patch && typeof patch === 'object') {
+            next = {
+              ...existing,
+              submissions: existing.submissions.map((s) =>
+                s.id === body.id ? {...s, ...patch} : s
               ),
             };
           }
@@ -240,7 +320,10 @@ export default async function handler(req: ReqLike, res: ResLike) {
       }
 
       await redisSet(config, STATE_KEY, next);
-      res.status(200).json({configured: true, state: next});
+      const activeMembers = await getActiveMembersCount(config, next).catch(() =>
+        next.submissions.filter((s) => s.status === 'approved' && !s.blocked).length
+      );
+      res.status(200).json({configured: true, state: next, activeMembers});
       return;
     }
 

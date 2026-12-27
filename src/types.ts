@@ -87,8 +87,6 @@ export interface PaymentSubmission {
   adminNote?: string;
 }
 
-export type KeyScope = 'global' | 'per-app';
-
 export interface EduNovaSettings {
   appName: string;
   entryTitle: string;
@@ -119,14 +117,6 @@ export interface EduNovaSettings {
   ownerName: string;
   ownerNote: string;
   footerText: string;
-  keySystemEnabled: boolean;
-  keyDurationHours: number;
-  keyGeneratorUrl: string;
-  keyTutorialUrl: string;
-  keyPrefix: string;
-  keyValidCodes: string;
-  keyScope: KeyScope;
-  vipKey?: string;
   maintenanceMode?: boolean;
   maintenanceTitle?: string;
   maintenanceMessage?: string;

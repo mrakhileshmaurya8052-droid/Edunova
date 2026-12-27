@@ -61,14 +61,6 @@ export const DEFAULT_SETTINGS: EduNovaSettings = {
   ownerNote:
     'Official approval help, device reset requests, and daily batch updates directly on Telegram.',
   footerText: 'Khatu Shyam Learning · Official Education Hub',
-  keySystemEnabled: false,
-  keyDurationHours: 48,
-  keyGeneratorUrl: '',
-  keyTutorialUrl: '',
-  keyPrefix: 'KSL',
-  keyValidCodes: 'KSL-FREE-2026',
-  keyScope: 'global',
-  vipKey: '',
   maintenanceMode: false,
   maintenanceTitle: 'App Under Maintenance',
   maintenanceMessage:

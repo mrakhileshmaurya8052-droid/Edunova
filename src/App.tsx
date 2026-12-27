@@ -1,11 +1,9 @@
 import React, {useEffect, useMemo, useState} from 'react';
-import {CheckCircle2} from 'lucide-react';
 import {AccessGateView} from './components/AccessGateView';
 import {AdminPanel} from './components/AdminPanel';
 import {AppStoreView} from './components/AppStoreView';
 import {DemoModal} from './components/DemoModal';
 import {DownloadModal} from './components/DownloadModal';
-import {KeyGateModal} from './components/KeyGateModal';
 import {MaintenanceView} from './components/MaintenanceView';
 import {PaymentView} from './components/PaymentView';
 import {PendingApprovalView} from './components/PendingApprovalView';
@@ -17,13 +15,6 @@ import {usePWAInstall} from './hooks/usePWAInstall';
 import {useEduNovaStore} from './store/useEduNovaStore';
 import {AppItem, ServerLink} from './types';
 import {checkSubmissionAccess, getDeviceProfile} from './utils/deviceLock';
-import {
-  consumePendingAppId,
-  formatRemainingTime,
-  isUnlocked,
-  isValidKey,
-  saveUnlock,
-} from './utils/keyAccess';
 
 function isAdminRoute(): boolean {
   if (typeof window === 'undefined') return false;
@@ -43,12 +34,18 @@ export default function App() {
     activeMembers,
     storageWarning,
     syncMode,
+    lastSyncedAt,
     unlockAccess,
     logoutSession,
     submitPayment,
     updateSubmission,
     bindCurrentDevice,
     manualApproveByPhone,
+    bulkApprovePending,
+    bulkUnlockAllDevices,
+    bulkUnblockAll,
+    bulkSetCategoryBadge,
+    bulkSetAppsEnabled,
     resetSubmission,
     selectSubmission,
     updateSubmissionStatus,
@@ -79,8 +76,6 @@ export default function App() {
     app: AppItem;
     server?: ServerLink | null;
   } | null>(null);
-  const [lockedApp, setLockedApp] = useState<AppItem | null>(null);
-  const [unlockNotice, setUnlockNotice] = useState<string | null>(null);
 
   const device = useMemo(() => getDeviceProfile(), []);
 
@@ -96,7 +91,7 @@ export default function App() {
 
   useEffect(() => {
     if (onAdminRoute) {
-      document.title = `${settings.appName} — Admin Panel`;
+      document.title = `${settings.appName} — VIP Admin Panel`;
     } else if (settings.maintenanceMode) {
       document.title = `${settings.appName} — Under Maintenance`;
     } else {
@@ -122,47 +117,6 @@ export default function App() {
     bindCurrentDevice,
   ]);
 
-  useEffect(() => {
-    if (onAdminRoute || typeof window === 'undefined') return;
-    const params = new URLSearchParams(window.location.search);
-    const incomingKey = params.get('unlock') || params.get('key');
-    if (!incomingKey) return;
-
-    if (!isValidKey(incomingKey, settings)) {
-      if (syncMode === 'checking') return;
-      setUnlockNotice('Invalid or expired verification key link.');
-      window.setTimeout(() => setUnlockNotice(null), 4000);
-      try {
-        window.history.replaceState({}, '', window.location.pathname || '/');
-      } catch {
-        // Ignore
-      }
-      return;
-    }
-
-    const pendingId = consumePendingAppId();
-    const hours = Math.max(1, Number(settings.keyDurationHours) || 48);
-    const expiresAt = saveUnlock(
-      settings.keyScope || 'global',
-      hours,
-      pendingId || undefined
-    );
-
-    try {
-      window.history.replaceState({}, '', window.location.pathname || '/');
-    } catch {
-      // Ignore
-    }
-
-    setUnlockNotice(`Access Unlocked! (${formatRemainingTime(expiresAt)})`);
-    window.setTimeout(() => setUnlockNotice(null), 4000);
-
-    if (pendingId) {
-      const targetApp = apps.find((a) => a.id === pendingId);
-      if (targetApp) setServerPickerApp(targetApp);
-    }
-  }, [settings, apps, syncMode, onAdminRoute]);
-
   const handleExitAdmin = () => {
     try {
       window.history.pushState({}, '', '/');
@@ -178,9 +132,16 @@ export default function App() {
         settings={settings}
         apps={apps}
         submissions={submissions}
+        activeMembers={activeMembers}
         syncMode={syncMode}
+        lastSyncedAt={lastSyncedAt}
         onRefresh={refreshFromStorage}
         onManualApprove={manualApproveByPhone}
+        onBulkApprovePending={bulkApprovePending}
+        onBulkUnlockAllDevices={bulkUnlockAllDevices}
+        onBulkUnblockAll={bulkUnblockAll}
+        onBulkSetCategoryBadge={bulkSetCategoryBadge}
+        onBulkSetAppsEnabled={bulkSetAppsEnabled}
         onUpdateSubmission={updateSubmission}
         onResetDeviceLock={resetDeviceLock}
         onExportBackup={exportBackupJson}
@@ -304,50 +265,17 @@ export default function App() {
     }
   }
 
-  const handleOpenApp = (app: AppItem) => {
-    if (settings.keySystemEnabled && !isUnlocked(settings, app.id)) {
-      setLockedApp(app);
-      return;
-    }
-    setServerPickerApp(app);
-  };
-
-  const handleWatchKeyTutorial = (tutorialUrl: string) => {
-    const tutorialApp: AppItem = {
-      id: 'ksl-key-tutorial',
-      name: 'KEY GUIDE VIDEO',
-      url: tutorialUrl,
-      openType: 'webview',
-      viewerMode: 'video',
-      useProxy: false,
-      badgeText: 'GUIDE',
-      iconKey: 'custom',
-    };
-    setLockedApp(null);
-    setActiveViewer({app: tutorialApp, server: {id: 'guide', label: 'Guide', url: tutorialUrl}});
-  };
-
   return (
     <>
       <AppStoreView
         settings={settings}
         apps={apps}
         currentSubmission={currentSubmission}
-        onOpenApp={handleOpenApp}
+        onOpenApp={(app) => setServerPickerApp(app)}
         onOpenRefer={() => setShowReferModal(true)}
         onRefresh={() => void refreshFromStorage()}
         onLogout={logoutSession}
       />
-
-      {unlockNotice && (
-        <div
-          role="status"
-          className="fixed top-4 left-1/2 -translate-x-1/2 z-[80] max-w-sm w-[calc(100%-32px)] rounded-2xl bg-emerald-950/95 border border-emerald-400/60 px-4 py-2.5 text-xs font-bold text-emerald-100 shadow-2xl flex items-center gap-2"
-        >
-          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-          <span className="truncate">{unlockNotice}</span>
-        </div>
-      )}
 
       {storageWarning && (
         <div
@@ -362,26 +290,6 @@ export default function App() {
         <ReferModal
           settings={settings}
           onClose={() => setShowReferModal(false)}
-        />
-      )}
-
-      {lockedApp && (
-        <KeyGateModal
-          app={lockedApp}
-          settings={settings}
-          onUnlocked={(expiresAt, viaVip) => {
-            const target = lockedApp;
-            setLockedApp(null);
-            setUnlockNotice(
-              viaVip
-                ? `VIP Key Verified! App Unlocked (${formatRemainingTime(expiresAt)})`
-                : `Access Unlocked! (${formatRemainingTime(expiresAt)})`
-            );
-            window.setTimeout(() => setUnlockNotice(null), 4000);
-            setServerPickerApp(target);
-          }}
-          onWatchTutorial={handleWatchKeyTutorial}
-          onClose={() => setLockedApp(null)}
         />
       )}
 

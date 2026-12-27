@@ -1,79 +1,86 @@
-import React, {useEffect, useMemo, useRef, useState} from 'react';
+import React, {useMemo, useRef, useState} from 'react';
 import {
   ArrowDown,
+  ArrowLeft,
   ArrowUp,
   Ban,
-  BarChart3,
   Check,
+  CheckCheck,
   CheckCircle2,
   Copy,
   Crown,
+  Database,
   Download,
-  ExternalLink,
   Eye,
   EyeOff,
-  Image as ImageIcon,
+  FileSpreadsheet,
+  FolderPlus,
   ImagePlus,
-  KeyRound,
-  Layers,
+  LayoutDashboard,
   Lock,
+  Palette,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
   Save,
   Search,
   Send,
-  Settings,
+  Server,
+  ShieldAlert,
+  ShieldBan,
   ShieldCheck,
   Smartphone,
+  Sparkles,
   Trash2,
   Unlock,
   Upload,
   UserPlus,
+  Users,
   Wrench,
   X,
   XCircle,
 } from 'lucide-react';
-import {DEFAULT_HERO_SLIDES, GENERATED_ASSETS} from '../data/defaults';
+import {GENERATED_ASSETS} from '../data/defaults';
 import {SyncMode} from '../store/useEduNovaStore';
 import {
   AppItem,
   ApprovalStatus,
-  CardStyle,
   EduNovaSettings,
   HeroSlide,
   PaymentSubmission,
   STORE_CATEGORIES,
+  ServerLink,
+  StoreCategory,
   ViewerMode,
 } from '../types';
 import {
+  buildTelegramPrefillUrl,
   formatShortDate,
+  normalizePhoneDigits,
   normalizeTelegramUrl,
-  normalizeUrl,
   readAndCompressImage,
 } from '../utils/image';
-import {
-  buildAutoUnlockUrl,
-  cleanPrefix,
-  clearAllUnlocks,
-  generateKeyCode,
-  normalizeKeyInput,
-  parseValidKeys,
-} from '../utils/keyAccess';
-import {describeMediaKind} from '../utils/media';
 import {AppLogoMark} from './AppLogoMark';
 
 interface AdminPanelProps {
   settings: EduNovaSettings;
   apps: AppItem[];
   submissions: PaymentSubmission[];
+  activeMembers: number;
   syncMode: SyncMode;
-  onRefresh: () => Promise<unknown> | void;
+  lastSyncedAt: string | null;
+  onRefresh: () => Promise<unknown>;
   onManualApprove: (
     name: string,
     phone: string,
     customDeviceId?: string
   ) => Promise<void>;
+  onBulkApprovePending: () => Promise<void>;
+  onBulkUnlockAllDevices: () => Promise<void>;
+  onBulkUnblockAll: () => Promise<void>;
+  onBulkSetCategoryBadge: (category: string, badgeText: string) => Promise<void>;
+  onBulkSetAppsEnabled: (category: string, enabled: boolean) => Promise<void>;
   onUpdateSubmission: (id: string, patch: Partial<PaymentSubmission>) => void;
   onResetDeviceLock: (id: string) => void;
   onExportBackup: () => string;
@@ -91,21 +98,77 @@ interface AdminPanelProps {
   onDeleteSubmission: (id: string) => void;
 }
 
-type AdminTab =
-  | 'overview'
-  | 'approvals'
-  | 'content'
-  | 'banners'
-  | 'keys'
-  | 'settings';
+type AdminTab = 'overview' | 'members' | 'content' | 'design' | 'vip' | 'backup';
+
+type MemberFilter =
+  | 'all'
+  | 'pending'
+  | 'approved'
+  | 'rejected'
+  | 'blocked'
+  | 'locked'
+  | 'unlocked';
+
+type ItemStyleFilter = 'all' | 'vip' | 'free' | 'hidden';
+
+const BADGE_PRESETS = ['VIP', 'FREE', 'LIVE', 'NEW', 'PDF', 'HD', 'HOT'];
+
+const ICON_OPTIONS = [
+  {key: 'pw', label: 'PW'},
+  {key: 'nexttopper', label: 'Next Topper'},
+  {key: 'khangs', label: 'Khan GS'},
+  {key: 'vidyakul', label: 'Vidyakul'},
+  {key: 'careerwill', label: 'Careerwill'},
+  {key: 'vidyagram', label: 'Vidyagram'},
+  {key: 'custom', label: 'Auto Initials'},
+];
+
+function createEmptyApp(category: StoreCategory = 'Apps'): Omit<AppItem, 'id'> {
+  return {
+    name: '',
+    subtitle: '',
+    url: '',
+    servers: [{id: `srv_${Date.now()}`, label: 'Server', url: ''}],
+    openType: 'webview',
+    viewerMode: 'proxy',
+    cardStyle: category === 'Apps' ? 'icon' : 'thumbnail',
+    useProxy: true,
+    badgeText: category === 'Apps' ? 'VIP' : 'FREE',
+    iconKey: 'custom',
+    category,
+    enabled: true,
+    featured: false,
+  };
+}
+
+function generateRandomCode(prefix = 'KSL'): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let out = '';
+  const bytes = new Uint8Array(4);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes);
+    for (let i = 0; i < 4; i++) out += chars[bytes[i] % chars.length];
+  } else {
+    for (let i = 0; i < 4; i++)
+      out += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return `${prefix}${out}`;
+}
 
 export const AdminPanel: React.FC<AdminPanelProps> = ({
   settings,
   apps,
   submissions,
+  activeMembers,
   syncMode,
+  lastSyncedAt,
   onRefresh,
   onManualApprove,
+  onBulkApprovePending,
+  onBulkUnlockAllDevices,
+  onBulkUnblockAll,
+  onBulkSetCategoryBadge,
+  onBulkSetAppsEnabled,
   onUpdateSubmission,
   onResetDeviceLock,
   onExportBackup,
@@ -124,302 +187,372 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 }) => {
   const [authenticated, setAuthenticated] = useState(false);
   const [passcode, setPasscode] = useState('');
-  const [showPass, setShowPass] = useState(false);
-  const [authError, setAuthError] = useState<string | null>(null);
+  const [showPasscode, setShowPasscode] = useState(false);
+  const [authError, setAuthError] = useState('');
+
   const [tab, setTab] = useState<AdminTab>('overview');
-  const [toast, setToast] = useState<string | null>(null);
-  const [previewImg, setPreviewImg] = useState<string | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
-  const [confirmReset, setConfirmReset] = useState(false);
-
-  // Approvals filters
-  const [subFilter, setSubFilter] = useState<
-    'all' | 'pending' | 'approved' | 'rejected' | 'blocked'
-  >('all');
-  const [subSearch, setSubSearch] = useState('');
-  const [manualName, setManualName] = useState('');
-  const [manualPhone, setManualPhone] = useState('');
-  const [manualDevice, setManualDevice] = useState('');
-
-  // Content manager state
-  const [catFilter, setCatFilter] = useState<string>('All');
-  const [itemSearch, setItemSearch] = useState('');
-  const [newName, setNewName] = useState('');
-  const [newUrl, setNewUrl] = useState('');
-  const [newCategory, setNewCategory] = useState<string>('Apps');
-  const [newSubtitle, setNewSubtitle] = useState('');
-  const [newBadge, setNewBadge] = useState('VIP');
-  const [newViewerMode, setNewViewerMode] = useState<ViewerMode>('proxy');
-  const [newCardStyle, setNewCardStyle] = useState<CardStyle>('icon');
-  const [newLogo, setNewLogo] = useState<string | undefined>(undefined);
-  const [newThumb, setNewThumb] = useState<string | undefined>(undefined);
-
-  // Key system state
-  const [newKeyInput, setNewKeyInput] = useState('');
-
-  // Banners / Slides state
   const [draft, setDraft] = useState<EduNovaSettings>(settings);
+  const [toast, setToast] = useState<string | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  const [confirmFactory, setConfirmFactory] = useState(false);
+  const [confirmResetApps, setConfirmResetApps] = useState(false);
 
+  // Members state
+  const [memberFilter, setMemberFilter] = useState<MemberFilter>('all');
+  const [memberSearch, setMemberSearch] = useState('');
+  const [quickName, setQuickName] = useState('');
+  const [quickPhone, setQuickPhone] = useState('');
+  const [quickDevice, setQuickDevice] = useState('');
+  const [zoomScreenshot, setZoomScreenshot] = useState<string | null>(null);
+  const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
+  const [noteDraft, setNoteDraft] = useState('');
+
+  // Content & Servers state
+  const [catFilter, setCatFilter] = useState<'ALL' | StoreCategory>('ALL');
+  const [styleFilter, setStyleFilter] = useState<ItemStyleFilter>('all');
+  const [itemSearch, setItemSearch] = useState('');
+  const [editingAppId, setEditingAppId] = useState<string | null>(null);
+  const [showAddForm, setShowAddForm] = useState(false);
+  const [appForm, setAppForm] = useState<Omit<AppItem, 'id'>>(() =>
+    createEmptyApp('Apps')
+  );
+
+  // Hidden file input refs
   const qrInputRef = useRef<HTMLInputElement | null>(null);
-  const storeLogoInputRef = useRef<HTMLInputElement | null>(null);
+  const logoInputRef = useRef<HTMLInputElement | null>(null);
   const entryBannerInputRef = useRef<HTMLInputElement | null>(null);
-  const newLogoRef = useRef<HTMLInputElement | null>(null);
-  const newThumbRef = useRef<HTMLInputElement | null>(null);
-  const importBackupRef = useRef<HTMLInputElement | null>(null);
-
-  useEffect(() => {
-    setDraft(settings);
-  }, [settings]);
-
-  useEffect(() => {
-    if (!authenticated) return;
-    void onRefresh();
-    const timer = window.setInterval(() => {
-      void onRefresh();
-    }, 6000);
-    return () => window.clearInterval(timer);
-  }, [authenticated, onRefresh]);
+  const heroBannerInputRef = useRef<HTMLInputElement | null>(null);
+  const appIconInputRef = useRef<HTMLInputElement | null>(null);
+  const appThumbInputRef = useRef<HTMLInputElement | null>(null);
+  const backupInputRef = useRef<HTMLInputElement | null>(null);
 
   const showToast = (msg: string) => {
     setToast(msg);
-    window.setTimeout(() => setToast(null), 2800);
+    window.setTimeout(() => setToast(null), 2600);
   };
 
   const handleLogin = (e: React.FormEvent) => {
     e.preventDefault();
-    if (passcode.trim() === settings.adminCode) {
-      setAuthenticated(true);
-      setAuthError(null);
-      setDraft(settings);
+    const entered = passcode.trim();
+    const expected = (settings.adminCode || 'Shivkumari872@').trim();
+    if (!entered) {
+      setAuthError('Kripya Admin Passcode enter karein.');
       return;
     }
-    setAuthError('Wrong admin access code.');
-  };
-
-  const handleManualRefresh = async () => {
-    setRefreshing(true);
-    try {
-      await onRefresh();
-      showToast('Data synced.');
-    } finally {
-      window.setTimeout(() => setRefreshing(false), 350);
+    if (entered !== expected) {
+      setAuthError('Galat Admin Passcode.');
+      return;
     }
+    setAuthError('');
+    setDraft(settings);
+    setAuthenticated(true);
   };
 
-  const handleImageUpload = async (
-    file: File | undefined,
-    onDone: (dataUrl: string) => void,
-    maxDim = 720
-  ) => {
-    if (!file) return;
+  const handleCopy = async (text: string, label: string) => {
     try {
-      const compressed = await readAndCompressImage(file, maxDim, 0.72, false);
-      onDone(compressed);
+      await navigator.clipboard.writeText(text);
+      showToast(`${label} copied!`);
     } catch {
-      showToast('Could not process selected image.');
+      showToast(`Could not copy ${label}`);
     }
   };
 
-  const handleSaveSettings = (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSaveDraft = (message = 'Settings saved!') => {
     onUpdateSettings(draft);
-    showToast('All settings saved!');
+    showToast(message);
   };
 
-  const handleQuickApprove = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const digits = manualPhone.replace(/\D/g, '');
-    if (digits.length < 10) {
-      showToast('Enter a valid 10-digit mobile number.');
-      return;
-    }
-    await onManualApprove(
-      manualName.trim() || 'Student',
-      manualPhone.trim(),
-      manualDevice.trim() || undefined
-    );
-    setManualName('');
-    setManualPhone('');
-    setManualDevice('');
-    showToast('Student approved!');
+  const handleForceSync = async () => {
+    setSyncing(true);
+    await onRefresh();
+    setSyncing(false);
+    showToast('Cloud sync complete!');
   };
 
-  const handleCreateItem = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newName.trim() || !newUrl.trim()) {
-      showToast('Enter both title and hidden link.');
-      return;
-    }
-    onAddApp({
-      name: newName.trim(),
-      url: newUrl.trim(),
-      subtitle: newSubtitle.trim() || undefined,
-      category: newCategory,
-      cardStyle: newCardStyle,
-      viewerMode: newViewerMode,
-      openType: 'webview',
-      useProxy: newViewerMode === 'proxy' || newViewerMode === 'pdf',
-      badgeText: newBadge.trim().toUpperCase() || 'VIP',
-      iconKey: 'custom',
-      logoDataUrl: newLogo,
-      thumbnailDataUrl: newThumb,
-      enabled: true,
-    });
-    setNewName('');
-    setNewUrl('');
-    setNewSubtitle('');
-    setNewLogo(undefined);
-    setNewThumb(undefined);
-    showToast(`Added "${newName.trim()}" to ${newCategory}.`);
+  // CSV export helper
+  const exportMembersCsv = () => {
+    const header = [
+      'Name',
+      'Phone',
+      'Telegram',
+      'Status',
+      'Blocked',
+      'Device ID',
+      'Device Label',
+      'Submitted At',
+      'Admin Note',
+    ];
+    const rows = submissions.map((s) => [
+      s.name,
+      s.phone,
+      s.telegramUsername || '',
+      s.status,
+      s.blocked ? 'YES' : 'NO',
+      s.deviceId || '',
+      s.deviceLabel || '',
+      s.submittedAt,
+      (s.adminNote || '').replace(/\r?\n/g, ' '),
+    ]);
+    const csv = [header, ...rows]
+      .map((r) => r.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(','))
+      .join('\n');
+    const blob = new Blob([csv], {type: 'text/csv;charset=utf-8;'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `khatu-shyam-members-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast('Members CSV downloaded!');
   };
 
-  const handleExport = () => {
+  const exportJsonFile = () => {
     const raw = onExportBackup();
     const blob = new Blob([raw], {type: 'application/json'});
     const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `ksl_backup_${new Date().toISOString().slice(0, 10)}.json`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `khatu-shyam-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
     URL.revokeObjectURL(url);
-    showToast('Backup JSON downloaded.');
+    showToast('JSON Backup downloaded!');
   };
 
-  const handleImport = async (file: File | undefined) => {
-    if (!file) return;
-    try {
-      const text = await file.text();
-      const ok = await onImportBackup(text);
-      showToast(ok ? 'Backup restored!' : 'Invalid backup file.');
-    } catch {
-      showToast('Could not read backup file.');
-    }
-  };
-
+  // Metrics
   const stats = useMemo(() => {
-    const pending = submissions.filter((s) => s.status === 'pending' && !s.blocked).length;
     const approved = submissions.filter((s) => s.status === 'approved' && !s.blocked).length;
-    const blocked = submissions.filter((s) => s.blocked).length;
-    const locked = submissions.filter((s) => s.deviceId && s.deviceLocked !== false).length;
-    const visible = apps.filter((a) => a.enabled !== false).length;
+    const pending = submissions.filter((s) => s.status === 'pending').length;
+    const locked = submissions.filter((s) => Boolean(s.deviceId) && s.deviceLocked !== false).length;
+    const blocked = submissions.filter((s) => Boolean(s.blocked)).length;
+    const vipItems = apps.filter((a) => (a.badgeText || '').toUpperCase().includes('VIP')).length;
+    const hiddenItems = apps.filter((a) => a.enabled === false).length;
+    const appsCatCount = apps.filter((a) => (a.category || 'Apps') === 'Apps').length;
     return {
-      totalItems: apps.length,
-      visibleItems: visible,
-      pending,
       approved,
-      blocked,
+      pending,
       locked,
+      blocked,
+      totalItems: apps.length,
+      appsCatCount,
+      thumbCatCount: apps.length - appsCatCount,
+      vipItems,
+      hiddenItems,
     };
   }, [apps, submissions]);
 
   const filteredSubmissions = useMemo(() => {
-    const q = subSearch.trim().toLowerCase();
-    return submissions.filter((sub) => {
-      if (subFilter === 'blocked' && !sub.blocked) return false;
-      if (subFilter === 'pending' && (sub.status !== 'pending' || sub.blocked)) return false;
-      if (subFilter === 'approved' && (sub.status !== 'approved' || sub.blocked)) return false;
-      if (subFilter === 'rejected' && sub.status !== 'rejected') return false;
+    const q = memberSearch.trim().toLowerCase();
+    return submissions.filter((s) => {
+      if (memberFilter === 'pending' && s.status !== 'pending') return false;
+      if (memberFilter === 'approved' && s.status !== 'approved') return false;
+      if (memberFilter === 'rejected' && s.status !== 'rejected') return false;
+      if (memberFilter === 'blocked' && !s.blocked) return false;
+      if (memberFilter === 'locked' && !s.deviceId) return false;
+      if (memberFilter === 'unlocked' && Boolean(s.deviceId)) return false;
       if (!q) return true;
       return (
-        sub.name.toLowerCase().includes(q) ||
-        sub.phone.toLowerCase().includes(q) ||
-        (sub.deviceId ?? '').toLowerCase().includes(q) ||
-        (sub.deviceLabel ?? '').toLowerCase().includes(q)
+        s.name.toLowerCase().includes(q) ||
+        s.phone.toLowerCase().includes(q) ||
+        (s.telegramUsername || '').toLowerCase().includes(q) ||
+        (s.deviceId || '').toLowerCase().includes(q)
       );
     });
-  }, [submissions, subFilter, subSearch]);
+  }, [submissions, memberFilter, memberSearch]);
 
-  const filteredItems = useMemo(() => {
+  const categoryCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const c of STORE_CATEGORIES) map.set(c, 0);
+    for (const a of apps) {
+      const cat = a.category || 'Apps';
+      map.set(cat, (map.get(cat) || 0) + 1);
+    }
+    return map;
+  }, [apps]);
+
+  const filteredApps = useMemo(() => {
     const q = itemSearch.trim().toLowerCase();
     return [...apps]
       .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0))
-      .filter((item) => {
-        const cat = item.category || 'Apps';
-        if (catFilter !== 'All' && cat !== catFilter) return false;
+      .filter((a) => {
+        if (catFilter !== 'ALL' && (a.category || 'Apps') !== catFilter) return false;
+        const isVip = (a.badgeText || '').toUpperCase().includes('VIP');
+        if (styleFilter === 'vip' && !isVip) return false;
+        if (styleFilter === 'free' && isVip) return false;
+        if (styleFilter === 'hidden' && a.enabled !== false) return false;
         if (!q) return true;
         return (
-          item.name.toLowerCase().includes(q) ||
-          (item.subtitle ?? '').toLowerCase().includes(q) ||
-          cat.toLowerCase().includes(q) ||
-          item.url.toLowerCase().includes(q)
+          a.name.toLowerCase().includes(q) ||
+          (a.subtitle || '').toLowerCase().includes(q) ||
+          (a.category || '').toLowerCase().includes(q)
         );
       });
-  }, [apps, catFilter, itemSearch]);
+  }, [apps, catFilter, styleFilter, itemSearch]);
 
-  const slides: HeroSlide[] =
-    Array.isArray(draft.heroSlides) && draft.heroSlides.length > 0
-      ? draft.heroSlides
-      : DEFAULT_HERO_SLIDES;
-
-  const updateSlide = (id: string, patch: Partial<HeroSlide>) => {
-    const next = slides.map((s) => (s.id === id ? {...s, ...patch} : s));
-    setDraft((d) => ({...d, heroSlides: next}));
+  const openEditItem = (item: AppItem) => {
+    const normalizedServers: ServerLink[] =
+      Array.isArray(item.servers) && item.servers.length > 0
+        ? item.servers
+        : [{id: `srv_${Date.now()}`, label: 'Server', url: item.url || ''}];
+    setEditingAppId(item.id);
+    setShowAddForm(true);
+    setAppForm({
+      name: item.name,
+      subtitle: item.subtitle || '',
+      url: item.url || normalizedServers[0]?.url || '',
+      servers: normalizedServers,
+      openType: 'webview',
+      viewerMode: item.viewerMode || (item.useProxy === false ? 'direct' : 'proxy'),
+      cardStyle:
+        item.cardStyle || ((item.category || 'Apps') === 'Apps' ? 'icon' : 'thumbnail'),
+      useProxy: item.useProxy !== false,
+      badgeText: item.badgeText || 'FREE',
+      iconKey: item.iconKey || 'custom',
+      logoDataUrl: item.logoDataUrl,
+      thumbnailDataUrl: item.thumbnailDataUrl,
+      category: item.category || 'Apps',
+      enabled: item.enabled !== false,
+      featured: Boolean(item.featured),
+      sortOrder: item.sortOrder,
+    });
   };
 
-  // Admin Login Screen
+  const handleSaveItem = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!appForm.name.trim()) {
+      showToast('App / Item ka naam likhein.');
+      return;
+    }
+    const cleanServers = (appForm.servers || [])
+      .map((s, idx) => ({
+        id: s.id || `srv_${Date.now()}_${idx}`,
+        label: s.label.trim() || `Server ${idx + 1}`,
+        url: s.url.trim(),
+      }))
+      .filter((s) => s.url.length > 0);
+
+    const primaryUrl = cleanServers[0]?.url || appForm.url.trim();
+    if (!primaryUrl) {
+      showToast('Kam se kam 1 server link daalein.');
+      return;
+    }
+
+    const payload: Omit<AppItem, 'id'> = {
+      ...appForm,
+      name: appForm.name.trim(),
+      url: primaryUrl,
+      servers: cleanServers.length > 0 ? cleanServers : [{id: 'srv-1', label: 'Server', url: primaryUrl}],
+      openType: 'webview',
+      useProxy: appForm.viewerMode === 'proxy' || appForm.viewerMode === 'pdf',
+    };
+
+    if (editingAppId) {
+      onUpdateApp(editingAppId, payload);
+      showToast('Item updated!');
+    } else {
+      onAddApp(payload);
+      showToast('New item added to Store!');
+    }
+    setShowAddForm(false);
+    setEditingAppId(null);
+    setAppForm(createEmptyApp(catFilter === 'ALL' ? 'Apps' : catFilter));
+  };
+
+  const handleQuickApprove = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const digits = normalizePhoneDigits(quickPhone);
+    if (digits.length !== 10) {
+      showToast('Sahi 10-digit mobile number daalein.');
+      return;
+    }
+    await onManualApprove(quickName.trim() || 'VIP Student', digits, quickDevice.trim());
+    setQuickName('');
+    setQuickPhone('');
+    setQuickDevice('');
+    showToast('Member Pre-Approved!');
+  };
+
+  const handleUploadImage = async (
+    file: File,
+    maxDim: number,
+    onDone: (dataUrl: string) => void
+  ) => {
+    try {
+      const dataUrl = await readAndCompressImage(file, maxDim, 0.78);
+      onDone(dataUrl);
+      showToast('Image uploaded! Save karein.');
+    } catch {
+      showToast('Image upload failed.');
+    }
+  };
+
+  // PASSCODE LOCK SCREEN
   if (!authenticated) {
     return (
-      <div
-        className="fixed inset-0 z-50 nova-canvas-bg flex items-center justify-center p-4"
-        role="dialog"
-        aria-modal="true"
-        aria-label="Admin Login"
-      >
-        <div className="w-full max-w-sm ksl-panel rounded-3xl p-6 sm:p-7 relative">
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close admin login"
-            className="absolute top-4 right-4 min-w-[40px] min-h-[40px] rounded-xl ksl-ghost-btn text-slate-300 flex items-center justify-center cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
-
-          <div className="w-12 h-12 rounded-2xl bg-amber-500/18 border border-amber-400/50 flex items-center justify-center mb-4">
-            <ShieldCheck className="w-6 h-6 text-amber-300" />
+      <div className="min-h-dvh w-full bg-[#090806] text-white flex items-center justify-center p-4 relative overflow-hidden">
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 bg-[radial-gradient(ellipse_75%_45%_at_50%_28%,rgba(245,158,11,0.22)_0%,transparent_72%)]"
+        />
+        <div className="relative z-10 w-full max-w-sm rounded-[28px] bg-[#13100b]/95 border border-amber-500/40 p-6 shadow-[0_24px_80px_rgba(0,0,0,0.92)]">
+          <div className="flex flex-col items-center text-center mb-6">
+            <div className="w-16 h-16 rounded-full bg-gradient-to-br from-amber-300 to-orange-500 flex items-center justify-center text-slate-950 shadow-[0_0_32px_rgba(245,158,11,0.5)] mb-3.5">
+              <Crown className="w-8 h-8" strokeWidth={2.4} />
+            </div>
+            <h1 className="font-display text-2xl font-extrabold text-amber-200">
+              VIP Admin Panel
+            </h1>
+            <p className="text-xs text-slate-400 mt-1">
+              {settings.appName} Command Center
+            </p>
           </div>
-          <h2 className="font-display text-2xl font-extrabold text-white">
-            Admin Control Login
-          </h2>
-          <p className="text-xs text-slate-400 mt-1">
-            Enter your admin passcode to manage the entire {settings.appName} portal.
-          </p>
 
-          <form onSubmit={handleLogin} className="mt-5 space-y-4">
+          <form onSubmit={handleLogin} className="space-y-4">
             <div className="relative">
-              <Lock className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
-                type={showPass ? 'text' : 'password'}
+                type={showPasscode ? 'text' : 'password'}
                 value={passcode}
                 onChange={(e) => {
                   setPasscode(e.target.value);
-                  if (authError) setAuthError(null);
+                  setAuthError('');
                 }}
-                placeholder="Admin access code"
+                placeholder="Enter Admin Passcode"
                 autoFocus
-                className="w-full h-12 rounded-xl bg-[#040711] border border-slate-700/90 pl-10 pr-12 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
+                className="w-full min-h-[48px] rounded-2xl bg-black/60 border border-amber-500/35 focus:border-amber-400 pl-4 pr-11 text-sm font-bold text-white placeholder:text-slate-500 outline-none"
               />
               <button
                 type="button"
-                onClick={() => setShowPass((v) => !v)}
+                onClick={() => setShowPasscode((v) => !v)}
                 aria-label="Toggle passcode visibility"
-                className="absolute right-1.5 top-1/2 -translate-y-1/2 min-w-[40px] min-h-[40px] text-slate-400 hover:text-amber-200 flex items-center justify-center cursor-pointer"
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-amber-300 cursor-pointer"
               >
-                {showPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                {showPasscode ? (
+                  <EyeOff className="w-4 h-4" />
+                ) : (
+                  <Eye className="w-4 h-4" />
+                )}
               </button>
             </div>
+
             {authError && (
-              <p className="text-xs text-rose-400 font-medium" role="alert">
+              <p className="text-xs font-bold text-rose-300 text-center">
                 {authError}
               </p>
             )}
+
             <button
               type="submit"
-              className="w-full h-12 rounded-xl nova-open-btn text-white text-sm font-bold cursor-pointer"
+              className="w-full min-h-[48px] rounded-full bg-gradient-to-r from-amber-300 via-amber-400 to-orange-500 text-slate-950 font-display text-sm font-extrabold uppercase tracking-wider shadow-[0_10px_28px_-8px_rgba(245,158,11,0.75)] cursor-pointer"
             >
               Unlock Admin Panel
+            </button>
+
+            <button
+              type="button"
+              onClick={onClose}
+              className="w-full min-h-[40px] rounded-full bg-white/6 hover:bg-white/10 text-xs font-bold text-slate-300 flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              Back to App
             </button>
           </form>
         </div>
@@ -427,417 +560,629 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     );
   }
 
-  return (
-    <div
-      className="fixed inset-0 z-50 bg-[#04060d] flex flex-col"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Admin Panel"
-    >
-      {/* Top Bar */}
-      <header className="shrink-0 bg-[#070b17] nova-header-divider px-4 py-3 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-9 h-9 rounded-xl bg-amber-500/18 border border-amber-400/45 flex items-center justify-center shrink-0">
-            <ShieldCheck className="w-5 h-5 text-amber-300" />
-          </div>
-          <div className="min-w-0">
-            <h2 className="font-display text-sm sm:text-lg font-extrabold text-white truncate">
-              {settings.appName} Admin
-            </h2>
-            <p className="text-[11px] text-slate-400 truncate">
-              {syncMode === 'cloud' ? 'Cloud Sync Active' : 'Local Storage Mode'} · Full Control
-            </p>
-          </div>
-        </div>
-        <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() => void handleManualRefresh()}
-            disabled={refreshing}
-            className="min-h-[38px] px-3 rounded-xl ksl-ghost-btn text-slate-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-            <span className="hidden sm:inline">Sync</span>
-          </button>
-          <button
-            type="button"
-            onClick={onClose}
-            className="min-h-[38px] px-3.5 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-            Store
-          </button>
-        </div>
-      </header>
+  const tabs: Array<{
+    id: AdminTab;
+    label: string;
+    icon: React.ComponentType<{className?: string}>;
+    badge?: number;
+  }> = [
+    {id: 'overview', label: 'Dashboard', icon: LayoutDashboard},
+    {
+      id: 'members',
+      label: 'VIP Members',
+      icon: Users,
+      badge: stats.pending > 0 ? stats.pending : undefined,
+    },
+    {id: 'content', label: 'Store & Servers', icon: Server},
+    {id: 'design', label: 'Entry & Banners', icon: Palette},
+    {id: 'vip', label: 'VIP Controls', icon: Crown},
+    {id: 'backup', label: 'Security & Backup', icon: Database},
+  ];
 
-      {/* Tab Bar */}
-      <div className="shrink-0 bg-[#060914] border-b border-slate-800/80 px-3 sm:px-4 py-2 overflow-x-auto no-scrollbar">
-        <div className="max-w-7xl mx-auto flex items-center gap-2 min-w-max">
-          {[
-            {id: 'overview' as const, label: 'Overview', icon: BarChart3},
-            {
-              id: 'approvals' as const,
-              label: stats.pending > 0 ? `Approvals (${stats.pending})` : 'Approvals & Devices',
-              icon: Smartphone,
-            },
-            {id: 'content' as const, label: `Content (${apps.length})`, icon: Layers},
-            {id: 'banners' as const, label: 'First Page & Banners', icon: ImageIcon},
-            {id: 'keys' as const, label: 'Keys & VIP', icon: KeyRound},
-            {id: 'settings' as const, label: 'Settings & Backup', icon: Settings},
-          ].map((item) => {
-            const Icon = item.icon;
-            const active = tab === item.id;
+  const pendingList = submissions.filter((s) => s.status === 'pending').slice(0, 4);
+  const appOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+
+  return (
+    <div className="min-h-dvh w-full bg-[#090806] text-white flex flex-col">
+      {/* Top Sticky Header */}
+      <header className="sticky top-0 z-30 bg-[#0d0b08]/95 backdrop-blur-xl border-b border-amber-500/25 px-3 sm:px-5 py-3">
+        <div className="max-w-6xl mx-auto flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-amber-300 to-orange-500 text-slate-950 flex items-center justify-center shrink-0">
+              <Crown className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <h1 className="font-display text-sm sm:text-base font-extrabold text-amber-200 truncate">
+                {settings.appName} — VIP Admin
+              </h1>
+              <p className="text-[10px] text-emerald-400 font-bold flex items-center gap-1.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 inline-block animate-pulse" />
+                <span>
+                  {activeMembers} Live • {syncMode === 'cloud' ? 'Cloud Synced' : 'Local Mode'}
+                </span>
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => void handleForceSync()}
+              className="min-h-[36px] px-2.5 rounded-xl bg-white/8 hover:bg-white/14 text-xs font-bold text-slate-200 flex items-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin text-amber-400' : ''}`} />
+              <span className="hidden sm:inline">Sync</span>
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="min-h-[36px] px-3 rounded-xl bg-amber-500/20 hover:bg-amber-500/32 border border-amber-400/40 text-xs font-extrabold text-amber-200 flex items-center gap-1.5 cursor-pointer"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>App</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Scrollable Tab Bar */}
+        <nav className="max-w-6xl mx-auto mt-3 flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+          {tabs.map((t) => {
+            const Icon = t.icon;
+            const active = tab === t.id;
             return (
               <button
-                key={item.id}
+                key={t.id}
                 type="button"
-                onClick={() => {
-                  setDraft(settings);
-                  setTab(item.id);
-                }}
-                className={`min-h-[40px] px-3.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer ${
+                onClick={() => setTab(t.id)}
+                className={`shrink-0 min-h-[38px] px-3.5 rounded-full text-xs font-extrabold flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
                   active
-                    ? 'bg-amber-500/22 border border-amber-400/55 text-amber-200'
-                    : 'bg-white/5 border border-white/10 text-slate-300 hover:text-white'
+                    ? 'bg-gradient-to-r from-amber-300 via-amber-400 to-orange-500 text-slate-950 shadow-[0_6px_18px_-6px_rgba(245,158,11,0.75)]'
+                    : 'bg-white/6 hover:bg-white/12 text-slate-200 border border-white/10'
                 }`}
               >
                 <Icon className="w-3.5 h-3.5 shrink-0" />
-                {item.label}
+                <span>{t.label}</span>
+                {t.badge !== undefined && (
+                  <span className="px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-extrabold leading-none">
+                    {t.badge}
+                  </span>
+                )}
               </button>
             );
           })}
-        </div>
-      </div>
+        </nav>
+      </header>
 
-      {/* Main Scrollable Content */}
-      <div className="flex-1 overflow-y-auto px-3.5 sm:px-6 py-5 nova-canvas-bg">
-        <div className="max-w-7xl mx-auto space-y-5 pb-8">
-          {toast && (
-            <div
-              role="status"
-              className="rounded-xl border border-emerald-400/50 bg-emerald-950/90 px-4 py-2.5 text-xs font-semibold text-emerald-100 flex items-center gap-2"
+      {/* Main Content */}
+      <main className="flex-1 w-full max-w-6xl mx-auto px-3 sm:px-5 py-5 space-y-5 pb-20">
+        {settings.maintenanceMode && (
+          <div className="rounded-2xl bg-rose-950/70 border border-rose-500/50 px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs font-bold text-rose-100 flex items-center gap-2">
+              <Wrench className="w-4 h-4 text-rose-300" />
+              Maintenance Mode ON hai — students ko abhi Offline screen dikh rahi hai.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                onUpdateSettings({maintenanceMode: false});
+                setDraft((d) => ({...d, maintenanceMode: false}));
+                showToast('App is Live now!');
+              }}
+              className="min-h-[32px] px-3 rounded-full bg-emerald-500 text-slate-950 text-xs font-extrabold cursor-pointer"
             >
-              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-              {toast}
-            </div>
-          )}
+              Turn App LIVE
+            </button>
+          </div>
+        )}
 
-          {settings.maintenanceMode && (
-            <div className="rounded-2xl border border-rose-400/55 bg-rose-950/75 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <Wrench className="w-5 h-5 text-rose-300 shrink-0" />
-                <div className="min-w-0">
-                  <p className="text-xs sm:text-sm font-bold text-rose-100">
-                    Maintenance Mode ON — App is OFF for Students
+        {/* ==================== 1. DASHBOARD / OVERVIEW ==================== */}
+        {tab === 'overview' && (
+          <div className="space-y-5">
+            {/* 8 Live KPI Cards */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              {[
+                {label: 'Live Active', val: activeMembers, color: 'text-emerald-300'},
+                {label: 'Approved VIP', val: stats.approved, color: 'text-amber-300'},
+                {label: 'Pending', val: stats.pending, color: 'text-rose-300'},
+                {label: 'Locked Devices', val: stats.locked, color: 'text-sky-300'},
+                {label: 'Blocked Users', val: stats.blocked, color: 'text-red-400'},
+                {label: 'Store Items', val: stats.totalItems, color: 'text-white'},
+                {label: 'VIP Items', val: stats.vipItems, color: 'text-amber-400'},
+                {label: 'Hidden Items', val: stats.hiddenItems, color: 'text-slate-400'},
+              ].map((m) => (
+                <div
+                  key={m.label}
+                  className="rounded-2xl bg-[#13100b] border border-amber-500/22 p-3.5"
+                >
+                  <p className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
+                    {m.label}
                   </p>
-                  <p className="text-[11px] text-rose-200/80">
-                    Admin Panel remains open so you can re-enable anytime.
+                  <p className={`font-display text-2xl font-extrabold tabular-nums mt-1 ${m.color}`}>
+                    {m.val}
                   </p>
                 </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  onUpdateSettings({maintenanceMode: false});
-                  showToast('App is LIVE again!');
-                }}
-                className="min-h-[38px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer"
-              >
-                Go Live Now
-              </button>
+              ))}
             </div>
-          )}
 
-          {/* TAB 1: OVERVIEW */}
-          {tab === 'overview' && (
-            <section className="space-y-5">
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-                {[
-                  {label: 'Total Items', val: stats.totalItems, color: 'text-white'},
-                  {label: 'Visible Live', val: stats.visibleItems, color: 'text-emerald-300'},
-                  {label: 'Approved Users', val: stats.approved, color: 'text-sky-300'},
-                  {label: 'Pending Proof', val: stats.pending, color: 'text-amber-300'},
-                  {label: 'Locked Devices', val: stats.locked, color: 'text-violet-300'},
-                  {label: 'Blocked Users', val: stats.blocked, color: 'text-rose-300'},
-                ].map((m) => (
-                  <div key={m.label} className="ksl-panel rounded-2xl p-4">
-                    <p className="text-xs text-slate-400">{m.label}</p>
-                    <p className={`mt-1 font-display text-2xl font-extrabold tabular-nums ${m.color}`}>
-                      {m.val}
-                    </p>
-                  </div>
-                ))}
-              </div>
-
-              {/* Instant Power Toggles */}
-              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3.5">
+            {/* 5 One-Tap Power Toggles */}
+            <div className="space-y-2.5">
+              <h2 className="font-display text-sm font-extrabold uppercase tracking-wider text-amber-300">
+                One-Tap Power Controls
+              </h2>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                 {[
                   {
-                    title: 'Entry Gate & Approval',
+                    title: 'Entry Gate & Payment Flow',
                     desc: settings.gateEnabled
-                      ? 'Access Code → Payment QR → Approval ON'
-                      : 'Direct Store open (Gate bypassed)',
+                      ? 'Access Code → QR → Approval active'
+                      : 'Bypass ON (Direct Store open)',
                     active: settings.gateEnabled,
-                    onToggle: () => {
+                    onClick: () => {
                       const next = !settings.gateEnabled;
                       onUpdateSettings({gateEnabled: next});
-                      showToast(next ? '3-Step Gate ON.' : 'Direct Store ON.');
+                      setDraft((d) => ({...d, gateEnabled: next}));
+                      showToast(next ? 'Entry Gate ON.' : 'Direct Store ON.');
                     },
                   },
                   {
                     title: 'Device Fetch & Lock Bot',
                     desc: settings.deviceLockEnabled
-                      ? '1 Mobile Number ↔ 1 Device strictly enforced'
+                      ? '1 Number ↔ 1 Device strictly locked'
                       : 'Multi-device login allowed',
                     active: settings.deviceLockEnabled,
-                    onToggle: () => {
+                    onClick: () => {
                       const next = !settings.deviceLockEnabled;
                       onUpdateSettings({deviceLockEnabled: next});
+                      setDraft((d) => ({...d, deviceLockEnabled: next}));
                       showToast(next ? 'Device Lock Bot ON.' : 'Device Lock Bot OFF.');
                     },
                   },
                   {
-                    title: '48-Hour Key Gate',
-                    desc: settings.keySystemEnabled
-                      ? 'Shows VIP Key Gate when opening items'
-                      : 'Items open directly inside viewer',
-                    active: settings.keySystemEnabled,
-                    onToggle: () => {
-                      const next = !settings.keySystemEnabled;
-                      onUpdateSettings({keySystemEnabled: next});
-                      showToast(next ? 'Key System ON.' : 'Key System OFF.');
-                    },
-                  },
-                  {
                     title: 'Block Telegram / WhatsApp',
-                    desc: settings.blockSocialLinks !== false
-                      ? 'Blocks community links inside opened apps'
-                      : 'External community links allowed in apps',
+                    desc:
+                      settings.blockSocialLinks !== false
+                        ? 'Community links blocked inside opened apps'
+                        : 'External links allowed inside apps',
                     active: settings.blockSocialLinks !== false,
-                    onToggle: () => {
+                    onClick: () => {
                       const next = settings.blockSocialLinks === false;
                       onUpdateSettings({blockSocialLinks: next});
-                      showToast(
-                        next
-                          ? 'Telegram / WhatsApp blocker ON.'
-                          : 'Telegram / WhatsApp blocker OFF.'
-                      );
+                      setDraft((d) => ({...d, blockSocialLinks: next}));
+                      showToast(next ? 'Social Blocker ON.' : 'Social Blocker OFF.');
                     },
                   },
                   {
                     title: 'Maintenance Mode',
                     desc: settings.maintenanceMode
                       ? 'App is OFF for students right now'
-                      : 'App is Live & accepting students',
+                      : 'App is Live for all students',
                     active: Boolean(settings.maintenanceMode),
                     danger: Boolean(settings.maintenanceMode),
-                    onToggle: () => {
+                    onClick: () => {
                       const next = !settings.maintenanceMode;
                       onUpdateSettings({maintenanceMode: next});
-                      showToast(next ? 'Maintenance Mode ON.' : 'App is Live!');
+                      setDraft((d) => ({...d, maintenanceMode: next}));
+                      showToast(next ? 'Maintenance Mode ON.' : 'App is LIVE!');
                     },
                   },
-                ].map((ctrl) => (
+                  {
+                    title: 'Telegram Strip in App',
+                    desc: settings.showTelegramStrip
+                      ? 'Shows official Telegram CTA'
+                      : 'Telegram strip hidden',
+                    active: settings.showTelegramStrip,
+                    onClick: () => {
+                      const next = !settings.showTelegramStrip;
+                      onUpdateSettings({showTelegramStrip: next});
+                      setDraft((d) => ({...d, showTelegramStrip: next}));
+                      showToast(next ? 'Telegram Strip ON.' : 'Telegram Strip OFF.');
+                    },
+                  },
+                ].map((c) => (
                   <button
-                    key={ctrl.title}
+                    key={c.title}
                     type="button"
-                    onClick={ctrl.onToggle}
+                    onClick={c.onClick}
                     className={`rounded-2xl p-4 text-left border transition-colors cursor-pointer ${
-                      ctrl.danger
-                        ? 'border-rose-400/60 bg-rose-950/50'
-                        : ctrl.active
-                        ? 'border-emerald-400/45 bg-emerald-950/35'
-                        : 'border-slate-800 bg-[#090e1c]'
+                      c.danger
+                        ? 'bg-rose-950/55 border-rose-500/60'
+                        : c.active
+                          ? 'bg-emerald-950/38 border-emerald-500/45'
+                          : 'bg-[#12100d] border-white/10'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-bold text-white">{ctrl.title}</span>
+                      <span className="font-display text-sm font-extrabold text-white">
+                        {c.title}
+                      </span>
                       <span
-                        className={`text-xs font-bold ${
-                          ctrl.danger
-                            ? 'text-rose-300'
-                            : ctrl.active
-                            ? 'text-emerald-300'
-                            : 'text-slate-400'
+                        className={`px-2.5 py-0.5 rounded-full text-[10px] font-extrabold ${
+                          c.danger
+                            ? 'bg-rose-500 text-white'
+                            : c.active
+                              ? 'bg-emerald-500 text-slate-950'
+                              : 'bg-white/10 text-slate-400'
                         }`}
                       >
-                        {ctrl.active ? 'ON' : 'OFF'}
+                        {c.active ? 'ON' : 'OFF'}
                       </span>
                     </div>
-                    <p className="mt-1.5 text-xs text-slate-400 leading-relaxed">
-                      {ctrl.desc}
-                    </p>
+                    <p className="text-xs text-slate-300/80 mt-1.5">{c.desc}</p>
                   </button>
                 ))}
               </div>
+            </div>
 
-              {/* Quick Links */}
-              <div className="ksl-panel rounded-2xl p-5 flex flex-wrap items-center justify-between gap-3">
-                <div className="min-w-0">
-                  <h3 className="font-display text-base font-bold text-white">
-                    Share Portal Links
-                  </h3>
-                  <p className="text-xs text-slate-400 mt-0.5">
-                    Copy your student portal link or separate admin login link.
-                  </p>
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const u = `${window.location.origin}/`;
-                      void navigator.clipboard?.writeText(u);
-                      showToast(`Student link copied: ${u}`);
-                    }}
-                    className="min-h-[40px] px-4 rounded-xl nova-open-btn text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Copy className="w-3.5 h-3.5" />
-                    Copy Student Link
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const u = `${window.location.origin}/admin`;
-                      void navigator.clipboard?.writeText(u);
-                      showToast(`Admin link copied: ${u}`);
-                    }}
-                    className="min-h-[40px] px-4 rounded-xl ksl-ghost-btn text-amber-200 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Copy className="w-3.5 h-3.5" />
-                    Copy Admin Link
-                  </button>
-                </div>
+            {/* Quick VIP Actions Bar */}
+            <div className="rounded-2xl bg-[#13100b] border border-amber-500/25 p-4 space-y-3">
+              <h2 className="font-display text-sm font-extrabold text-amber-200 flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-amber-400" />
+                Quick Actions
+              </h2>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleCopy(appOrigin, 'App link')}
+                  className="min-h-[38px] px-3.5 rounded-full bg-white/8 hover:bg-white/14 text-xs font-bold text-white flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5 text-amber-400" />
+                  Copy App Link
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleCopy(settings.accessCode, 'Access Code')}
+                  className="min-h-[38px] px-3.5 rounded-full bg-amber-500/18 hover:bg-amber-500/28 border border-amber-400/35 text-xs font-bold text-amber-200 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Lock className="w-3.5 h-3.5" />
+                  Code: {settings.accessCode}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTab('members')}
+                  className="min-h-[38px] px-3.5 rounded-full bg-emerald-500/18 hover:bg-emerald-500/28 border border-emerald-400/35 text-xs font-bold text-emerald-200 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <UserPlus className="w-3.5 h-3.5" />
+                  Add VIP Member
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingAppId(null);
+                    setAppForm(createEmptyApp('Apps'));
+                    setShowAddForm(true);
+                    setTab('content');
+                  }}
+                  className="min-h-[38px] px-3.5 rounded-full bg-indigo-500/22 hover:bg-indigo-500/32 border border-indigo-400/40 text-xs font-bold text-indigo-200 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <FolderPlus className="w-3.5 h-3.5" />
+                  Add New App
+                </button>
+                <button
+                  type="button"
+                  onClick={exportMembersCsv}
+                  className="min-h-[38px] px-3.5 rounded-full bg-sky-500/18 hover:bg-sky-500/28 border border-sky-400/35 text-xs font-bold text-sky-200 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  Export CSV
+                </button>
               </div>
-            </section>
-          )}
+            </div>
 
-          {/* TAB 2: APPROVALS & DEVICES */}
-          {tab === 'approvals' && (
-            <section className="space-y-4">
-              {/* Quick Approve Form */}
-              <form
-                onSubmit={(e) => void handleQuickApprove(e)}
-                className="ksl-panel rounded-2xl p-4 sm:p-5 space-y-3"
-              >
-                <h3 className="font-display text-sm font-bold text-white flex items-center gap-2">
-                  <UserPlus className="w-4 h-4 text-amber-300" />
-                  Quick Approve Student &amp; Pre-Bind Device
-                </h3>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-                  <input
-                    type="text"
-                    value={manualName}
-                    onChange={(e) => setManualName(e.target.value)}
-                    placeholder="Student name"
-                    className="h-11 rounded-xl bg-[#040711] border border-slate-700 px-3 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
-                  />
-                  <input
-                    type="tel"
-                    value={manualPhone}
-                    onChange={(e) => setManualPhone(e.target.value)}
-                    placeholder="10-digit mobile number"
-                    className="h-11 rounded-xl bg-[#040711] border border-slate-700 px-3 text-sm text-white tabular-nums placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
-                  />
-                  <input
-                    type="text"
-                    value={manualDevice}
-                    onChange={(e) => setManualDevice(e.target.value.toUpperCase())}
-                    placeholder="Device ID (optional — auto-locks)"
-                    className="h-11 rounded-xl bg-[#040711] border border-slate-700 px-3 font-mono text-xs text-amber-200 placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
-                  />
+            {/* Live Pending Preview */}
+            {pendingList.length > 0 && (
+              <div className="rounded-2xl bg-[#13100b] border border-rose-500/35 p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="font-display text-sm font-extrabold text-rose-200">
+                    Pending Requests ({stats.pending})
+                  </h2>
                   <button
-                    type="submit"
-                    className="h-11 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer"
+                    type="button"
+                    onClick={() => {
+                      void onBulkApprovePending();
+                      showToast('All pending approved!');
+                    }}
+                    className="min-h-[32px] px-3 rounded-full bg-emerald-500 text-slate-950 text-xs font-extrabold flex items-center gap-1 cursor-pointer"
                   >
-                    Approve Instantly
+                    <CheckCheck className="w-3.5 h-3.5" />
+                    Approve All
                   </button>
                 </div>
-              </form>
-
-              {/* Filter + Search */}
-              <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-center justify-between">
-                <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-                  {(['all', 'pending', 'approved', 'rejected', 'blocked'] as const).map((f) => (
-                    <button
-                      key={f}
-                      type="button"
-                      onClick={() => setSubFilter(f)}
-                      className={`min-h-[36px] px-3 rounded-xl text-xs font-semibold capitalize whitespace-nowrap cursor-pointer ${
-                        subFilter === f
-                          ? 'bg-amber-500/22 border border-amber-400/55 text-amber-200'
-                          : 'bg-white/5 border border-white/10 text-slate-300'
-                      }`}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {pendingList.map((s) => (
+                    <div
+                      key={s.id}
+                      className="rounded-xl bg-black/45 border border-white/10 p-3 flex items-center justify-between gap-2"
                     >
-                      {f}
-                    </button>
-                  ))}
-                </div>
-                <div className="relative sm:w-72">
-                  <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    type="search"
-                    value={subSearch}
-                    onChange={(e) => setSubSearch(e.target.value)}
-                    placeholder="Search name, phone, device ID..."
-                    className="w-full h-10 rounded-xl bg-[#040711] border border-slate-700 pl-9 pr-3 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
-                  />
-                </div>
-              </div>
-
-              {filteredSubmissions.length === 0 ? (
-                <div className="ksl-panel rounded-2xl p-10 text-center text-sm text-slate-400">
-                  No submissions matching this filter.
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {filteredSubmissions.map((sub) => (
-                    <div key={sub.id} className="ksl-panel rounded-2xl p-4 space-y-3">
-                      <div className="flex items-start gap-3.5">
-                        {sub.screenshotDataUrl ? (
-                          <button
-                            type="button"
-                            onClick={() => setPreviewImg(sub.screenshotDataUrl)}
-                            className="w-20 h-20 rounded-xl overflow-hidden border border-amber-400/35 shrink-0 cursor-pointer"
-                            title="View full screenshot"
-                          >
-                            <img
-                              src={sub.screenshotDataUrl}
-                              alt={sub.name}
-                              className="w-full h-full object-cover"
-                            />
-                          </button>
-                        ) : (
-                          <div className="w-20 h-20 rounded-xl bg-white/5 border border-slate-700 flex items-center justify-center shrink-0">
-                            <ImageIcon className="w-6 h-6 text-slate-500" />
-                          </div>
-                        )}
-                        <div className="min-w-0 flex-1 space-y-1">
-                          <h4 className="font-bold text-white truncate">{sub.name}</h4>
-                          <p className="text-xs font-mono text-sky-300 tabular-nums">
-                            {sub.phone}
-                          </p>
-                          <p className="text-[11px] text-slate-400">
-                            {sub.blocked
-                              ? 'Blocked'
-                              : sub.status.toUpperCase()}{' '}
-                            · {formatShortDate(sub.submittedAt)}
-                          </p>
-                          <p className="text-[11px] font-mono text-amber-200/90 truncate">
-                            {sub.deviceId
-                              ? `${sub.deviceId} (${sub.deviceLocked !== false ? 'Locked' : 'Unlocked'})`
-                              : 'No device bound yet'}
-                          </p>
-                        </div>
+                      <div className="min-w-0">
+                        <p className="font-display text-sm font-bold text-white truncate">
+                          {s.name}
+                        </p>
+                        <p className="text-xs font-mono text-amber-200/80">
+                          {s.phone}
+                        </p>
                       </div>
-
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-800">
+                      <div className="flex items-center gap-1.5 shrink-0">
                         <button
                           type="button"
                           onClick={() => {
-                            onUpdateSubmissionStatus(sub.id, 'approved');
-                            showToast(`Approved ${sub.name}`);
+                            onUpdateSubmissionStatus(s.id, 'approved');
+                            showToast(`${s.name} approved!`);
                           }}
-                          className="min-h-[36px] rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center justify-center gap-1 cursor-pointer"
+                          className="w-9 h-9 rounded-xl bg-emerald-500 text-slate-950 flex items-center justify-center cursor-pointer"
+                          title="Approve"
+                        >
+                          <Check className="w-4 h-4" strokeWidth={2.8} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onUpdateSubmissionStatus(s.id, 'rejected');
+                            showToast(`${s.name} rejected.`);
+                          }}
+                          className="w-9 h-9 rounded-xl bg-rose-500/25 text-rose-200 flex items-center justify-center cursor-pointer"
+                          title="Reject"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ==================== 2. VIP MEMBERS & DEVICES ==================== */}
+        {tab === 'members' && (
+          <div className="space-y-4">
+            {/* Quick Direct Pre-Approve Card */}
+            <form
+              onSubmit={(e) => void handleQuickApprove(e)}
+              className="rounded-2xl bg-[#13100b] border border-emerald-500/35 p-4 space-y-3"
+            >
+              <h2 className="font-display text-sm font-extrabold text-emerald-200 flex items-center gap-2">
+                <UserPlus className="w-4 h-4 text-emerald-400" />
+                Direct Add / Pre-Approve VIP Member
+              </h2>
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
+                <input
+                  type="text"
+                  value={quickName}
+                  onChange={(e) => setQuickName(e.target.value)}
+                  placeholder="Student Name"
+                  className="min-h-[42px] rounded-xl bg-black/55 border border-white/15 px-3 text-xs text-white outline-none focus:border-emerald-400"
+                />
+                <input
+                  type="tel"
+                  maxLength={10}
+                  value={quickPhone}
+                  onChange={(e) =>
+                    setQuickPhone(e.target.value.replace(/\D/g, '').slice(0, 10))
+                  }
+                  placeholder="10-digit Mobile *"
+                  className="min-h-[42px] rounded-xl bg-black/55 border border-white/15 px-3 text-xs font-mono text-white outline-none focus:border-emerald-400"
+                />
+                <input
+                  type="text"
+                  value={quickDevice}
+                  onChange={(e) => setQuickDevice(e.target.value)}
+                  placeholder="Optional Device ID"
+                  className="min-h-[42px] rounded-xl bg-black/55 border border-white/15 px-3 text-xs font-mono text-white outline-none focus:border-emerald-400"
+                />
+                <button
+                  type="submit"
+                  className="min-h-[42px] rounded-xl bg-gradient-to-r from-emerald-400 to-teal-500 text-slate-950 font-display text-xs font-extrabold uppercase cursor-pointer"
+                >
+                  + Approve Member
+                </button>
+              </div>
+            </form>
+
+            {/* Bulk Actions */}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  void onBulkApprovePending();
+                  showToast('All pending members approved!');
+                }}
+                className="min-h-[36px] px-3 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-xs font-bold text-emerald-200 flex items-center gap-1.5 cursor-pointer"
+              >
+                <CheckCheck className="w-3.5 h-3.5" />
+                Approve All Pending
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void onBulkUnlockAllDevices();
+                  showToast('All device locks cleared!');
+                }}
+                className="min-h-[36px] px-3 rounded-full bg-sky-500/20 border border-sky-400/40 text-xs font-bold text-sky-200 flex items-center gap-1.5 cursor-pointer"
+              >
+                <Unlock className="w-3.5 h-3.5" />
+                Reset All Devices
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void onBulkUnblockAll();
+                  showToast('All members unblocked!');
+                }}
+                className="min-h-[36px] px-3 rounded-full bg-amber-500/18 border border-amber-400/35 text-xs font-bold text-amber-200 flex items-center gap-1.5 cursor-pointer"
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                Unblock All
+              </button>
+              <button
+                type="button"
+                onClick={exportMembersCsv}
+                className="min-h-[36px] px-3 rounded-full bg-white/8 border border-white/15 text-xs font-bold text-white flex items-center gap-1.5 cursor-pointer"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+                Export CSV
+              </button>
+            </div>
+
+            {/* Search + Filters */}
+            <div className="space-y-2.5">
+              <div className="flex items-center gap-2 rounded-2xl bg-[#13100b] border border-white/12 px-3.5 min-h-[44px]">
+                <Search className="w-4 h-4 text-slate-400" />
+                <input
+                  type="text"
+                  value={memberSearch}
+                  onChange={(e) => setMemberSearch(e.target.value)}
+                  placeholder="Search by name, mobile, telegram, or Device ID..."
+                  className="flex-1 bg-transparent text-xs text-white placeholder:text-slate-500 outline-none"
+                />
+              </div>
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
+                {(
+                  [
+                    ['all', 'All'],
+                    ['pending', 'Pending'],
+                    ['approved', 'Approved'],
+                    ['rejected', 'Rejected'],
+                    ['blocked', 'Blocked'],
+                    ['locked', 'Device Locked'],
+                    ['unlocked', 'Unlocked'],
+                  ] as Array<[MemberFilter, string]>
+                ).map(([k, lbl]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() => setMemberFilter(k)}
+                    className={`shrink-0 min-h-[32px] px-3 rounded-full text-[11px] font-bold cursor-pointer ${
+                      memberFilter === k
+                        ? 'bg-amber-400 text-slate-950'
+                        : 'bg-white/8 text-slate-300 border border-white/10'
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Members List */}
+            {filteredSubmissions.length === 0 ? (
+              <div className="rounded-2xl bg-[#13100b] border border-white/10 py-10 text-center text-xs text-slate-400">
+                No members match this filter.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                {filteredSubmissions.map((s) => {
+                  const tgMsg = buildTelegramPrefillUrl(
+                    settings.telegramSupportLink || settings.telegramLink,
+                    `Hello ${s.name} (${s.phone}), Khatu Shyam Learning VIP Status: ${s.status.toUpperCase()}.`
+                  );
+                  return (
+                    <div
+                      key={s.id}
+                      className={`rounded-2xl p-4 border space-y-3 ${
+                        s.blocked
+                          ? 'bg-rose-950/35 border-rose-500/45'
+                          : s.status === 'approved'
+                            ? 'bg-[#12130d] border-emerald-500/35'
+                            : s.status === 'rejected'
+                              ? 'bg-[#171010] border-rose-500/30'
+                              : 'bg-[#14110b] border-amber-500/35'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="flex items-center flex-wrap gap-1.5">
+                            <h3 className="font-display text-sm font-extrabold text-white truncate">
+                              {s.name}
+                            </h3>
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[9px] font-extrabold uppercase ${
+                                s.blocked
+                                  ? 'bg-rose-500 text-white'
+                                  : s.status === 'approved'
+                                    ? 'bg-emerald-500 text-slate-950'
+                                    : s.status === 'rejected'
+                                      ? 'bg-rose-500/30 text-rose-200'
+                                      : 'bg-amber-400 text-slate-950'
+                              }`}
+                            >
+                              {s.blocked ? 'BLOCKED' : s.status}
+                            </span>
+                          </div>
+                          <p className="font-mono text-xs font-bold text-amber-200 mt-0.5">
+                            {s.phone}
+                            {s.telegramUsername ? ` · ${s.telegramUsername}` : ''}
+                          </p>
+                          <p className="text-[11px] text-slate-400 mt-0.5">
+                            {formatShortDate(s.submittedAt)}
+                          </p>
+                          <p className="text-[11px] font-mono text-sky-300 mt-1 flex items-center gap-1">
+                            <Smartphone className="w-3 h-3 shrink-0" />
+                            <span>
+                              {s.deviceId
+                                ? `${s.deviceId} (${s.deviceLocked !== false ? 'LOCKED' : 'OPEN'})`
+                                : 'No device locked yet'}
+                            </span>
+                          </p>
+                        </div>
+
+                        {s.screenshotDataUrl && (
+                          <button
+                            type="button"
+                            onClick={() => setZoomScreenshot(s.screenshotDataUrl)}
+                            className="w-16 h-16 rounded-xl overflow-hidden border border-amber-400/40 shrink-0 cursor-pointer"
+                            title="Zoom screenshot"
+                          >
+                            <img
+                              src={s.screenshotDataUrl}
+                              alt="Payment proof"
+                              className="w-full h-full object-cover"
+                            />
+                          </button>
+                        )}
+                      </div>
+
+                      {editingNoteId === s.id ? (
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            value={noteDraft}
+                            onChange={(e) => setNoteDraft(e.target.value)}
+                            placeholder="Write admin note..."
+                            className="flex-1 min-h-[34px] rounded-lg bg-black/60 border border-white/15 px-2.5 text-xs text-white outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onUpdateSubmission(s.id, {adminNote: noteDraft});
+                              setEditingNoteId(null);
+                              showToast('Note saved!');
+                            }}
+                            className="min-h-[34px] px-3 rounded-lg bg-amber-400 text-slate-950 text-xs font-extrabold cursor-pointer"
+                          >
+                            Save
+                          </button>
+                        </div>
+                      ) : (
+                        s.adminNote && (
+                          <p className="text-[11px] text-amber-100/80 bg-black/35 rounded-lg px-2.5 py-1.5">
+                            Note: {s.adminNote}
+                          </p>
+                        )
+                      )}
+
+                      <div className="flex flex-wrap gap-1.5 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onUpdateSubmission(s.id, {
+                              status: 'approved',
+                              blocked: false,
+                              reviewedAt: new Date().toISOString(),
+                            });
+                            showToast(`${s.name} approved!`);
+                          }}
+                          className="min-h-[32px] px-2.5 rounded-lg bg-emerald-500 text-slate-950 text-[11px] font-extrabold flex items-center gap-1 cursor-pointer"
                         >
                           <CheckCircle2 className="w-3.5 h-3.5" />
                           Approve
@@ -845,10 +1190,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         <button
                           type="button"
                           onClick={() => {
-                            onUpdateSubmissionStatus(sub.id, 'rejected');
-                            showToast(`Rejected ${sub.name}`);
+                            onUpdateSubmissionStatus(s.id, 'rejected');
+                            showToast(`${s.name} rejected.`);
                           }}
-                          className="min-h-[36px] rounded-lg bg-rose-600/80 hover:bg-rose-500 text-white text-xs font-bold flex items-center justify-center gap-1 cursor-pointer"
+                          className="min-h-[32px] px-2.5 rounded-lg bg-rose-500/22 text-rose-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
                         >
                           <XCircle className="w-3.5 h-3.5" />
                           Reject
@@ -856,1337 +1201,1238 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         <button
                           type="button"
                           onClick={() => {
-                            onResetDeviceLock(sub.id);
-                            showToast(`Device reset for ${sub.name}. Next login will lock new device.`);
+                            onResetDeviceLock(s.id);
+                            showToast('Device lock reset!');
                           }}
-                          className="min-h-[36px] rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/35 text-sky-200 text-xs font-semibold flex items-center justify-center gap-1 cursor-pointer"
+                          className="min-h-[32px] px-2.5 rounded-lg bg-sky-500/20 text-sky-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
                         >
-                          <Unlock className="w-3.5 h-3.5" />
+                          <RotateCcw className="w-3 h-3" />
                           Reset Dev
                         </button>
                         <button
                           type="button"
                           onClick={() => {
-                            const nextBlocked = !sub.blocked;
-                            onUpdateSubmission(sub.id, {blocked: nextBlocked});
-                            showToast(nextBlocked ? 'User blocked.' : 'User unblocked.');
+                            const next = !(s.deviceLocked !== false);
+                            onUpdateSubmission(s.id, {deviceLocked: next});
+                            showToast(next ? 'Device lock ON' : 'Device lock OFF');
                           }}
-                          className="min-h-[36px] rounded-lg bg-white/8 hover:bg-white/15 text-amber-200 text-xs font-semibold flex items-center justify-center gap-1 cursor-pointer"
+                          className="min-h-[32px] px-2.5 rounded-lg bg-white/8 text-slate-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
                         >
-                          <Ban className="w-3.5 h-3.5" />
-                          {sub.blocked ? 'Unblock' : 'Block'}
-                        </button>
-                      </div>
-
-                      <div className="flex items-center justify-between gap-2 text-[11px]">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const nextLock = sub.deviceLocked === false;
-                            onUpdateSubmission(sub.id, {deviceLocked: nextLock});
-                            showToast(
-                              nextLock
-                                ? 'Device lock re-enabled for user.'
-                                : 'Multi-device enabled for user.'
-                            );
-                          }}
-                          className="text-slate-400 hover:text-amber-300 cursor-pointer"
-                        >
-                          {sub.deviceLocked !== false
-                            ? 'Allow multi-device'
-                            : 'Re-enable single-device lock'}
+                          {s.deviceLocked !== false ? (
+                            <Lock className="w-3 h-3" />
+                          ) : (
+                            <Unlock className="w-3 h-3" />
+                          )}
+                          {s.deviceLocked !== false ? 'Locked' : 'Free'}
                         </button>
                         <button
                           type="button"
                           onClick={() => {
-                            onDeleteSubmission(sub.id);
-                            showToast('Submission deleted.');
+                            const next = !s.blocked;
+                            onUpdateSubmission(s.id, {blocked: next});
+                            showToast(next ? 'User blocked!' : 'User unblocked!');
                           }}
-                          className="text-rose-400 hover:text-rose-300 flex items-center gap-1 cursor-pointer"
+                          className="min-h-[32px] px-2.5 rounded-lg bg-red-500/20 text-red-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Ban className="w-3 h-3" />
+                          {s.blocked ? 'Unblock' : 'Block'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingNoteId(s.id);
+                            setNoteDraft(s.adminNote || '');
+                          }}
+                          className="min-h-[32px] px-2.5 rounded-lg bg-white/8 text-amber-200 text-[11px] font-bold cursor-pointer"
+                        >
+                          Note
+                        </button>
+                        <a
+                          href={tgMsg}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="min-h-[32px] px-2.5 rounded-lg bg-sky-500/18 text-sky-200 text-[11px] font-bold flex items-center gap-1"
+                        >
+                          <Send className="w-3 h-3" />
+                          TG
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onDeleteSubmission(s.id);
+                            showToast('Deleted.');
+                          }}
+                          className="min-h-[32px] px-2.5 rounded-lg bg-white/6 hover:bg-rose-500/25 text-slate-400 hover:text-rose-200 text-[11px] font-bold cursor-pointer"
+                          title="Delete member"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
-                          Delete
                         </button>
                       </div>
                     </div>
-                  ))}
-                </div>
-              )}
-            </section>
-          )}
-
-          {/* TAB 3: CONTENT MANAGER (ALL 10 CATEGORIES) */}
-          {tab === 'content' && (
-            <section className="space-y-5">
-              {/* Add New Content Card */}
-              <form
-                onSubmit={handleCreateItem}
-                className="ksl-panel rounded-2xl p-4 sm:p-5 space-y-4"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h3 className="font-display text-base font-bold text-white flex items-center gap-2">
-                    <Plus className="w-4 h-4 text-amber-300" />
-                    Add New App / Batch / Book / Live Item
-                  </h3>
-                  {newUrl.trim() && (
-                    <span className="text-xs font-semibold text-emerald-300">
-                      Detected: {describeMediaKind(newUrl)}
-                    </span>
-                  )}
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                  <input
-                    type="text"
-                    value={newName}
-                    onChange={(e) => setNewName(e.target.value)}
-                    placeholder="Title (e.g. Sankalp Batch)"
-                    className="h-11 rounded-xl bg-[#040711] border border-slate-700 px-3.5 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
-                  />
-                  <input
-                    type="text"
-                    value={newUrl}
-                    onChange={(e) => setNewUrl(e.target.value)}
-                    placeholder="Hidden URL (Site, YT, Drive, PDF, HLS)"
-                    className="h-11 rounded-xl bg-[#040711] border border-slate-700 px-3.5 text-sm text-sky-200 placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
-                  />
-                  <select
-                    value={newCategory}
-                    onChange={(e) => {
-                      const cat = e.target.value;
-                      setNewCategory(cat);
-                      setNewCardStyle(cat === 'Apps' ? 'icon' : 'thumbnail');
-                    }}
-                    className="h-11 rounded-xl bg-[#040711] border border-slate-700 px-3 text-sm text-white focus:outline-none focus:border-amber-400"
-                  >
-                    {STORE_CATEGORIES.map((c) => (
-                      <option key={c} value={c}>
-                        {c}
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    type="text"
-                    value={newBadge}
-                    onChange={(e) => setNewBadge(e.target.value)}
-                    placeholder="Label (VIP, LIVE, PDF, NEW)"
-                    className="h-11 rounded-xl bg-[#040711] border border-slate-700 px-3.5 text-sm text-amber-200 placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
-                  />
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                  <input
-                    type="text"
-                    value={newSubtitle}
-                    onChange={(e) => setNewSubtitle(e.target.value)}
-                    placeholder="Short description / subtitle"
-                    className="h-11 rounded-xl bg-[#040711] border border-slate-700 px-3.5 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
-                  />
-                  <select
-                    value={newViewerMode}
-                    onChange={(e) => setNewViewerMode(e.target.value as ViewerMode)}
-                    className="h-11 rounded-xl bg-[#040711] border border-slate-700 px-3 text-sm text-white focus:outline-none focus:border-amber-400"
-                  >
-                    <option value="proxy">Hidden Proxy (Community Blocked)</option>
-                    <option value="direct">Direct Hidden Embed</option>
-                    <option value="video">Video / HLS Stream Player</option>
-                    <option value="pdf">PDF / Book Reader</option>
-                  </select>
-                  <select
-                    value={newCardStyle}
-                    onChange={(e) => setNewCardStyle(e.target.value as CardStyle)}
-                    className="h-11 rounded-xl bg-[#040711] border border-slate-700 px-3 text-sm text-white focus:outline-none focus:border-amber-400"
-                  >
-                    <option value="icon">App Icon Card</option>
-                    <option value="thumbnail">16:9 Thumbnail Card</option>
-                  </select>
-
-                  <div className="flex gap-2">
-                    <input
-                      ref={newLogoRef}
-                      type="file"
-                      accept="image/*"
-                      className="hidden"
-                      onChange={(e) => {
-                        void handleImageUpload(e.target.files?.[0], setNewLogo, 256);
-                        e.target.value = '';
-                      }}
-                    />
-                    <input
-                      ref={newThumbRef}
-                      type="file"
-                      accept="image/*"
-                      className="hidden"
-                      onChange={(e) => {
-                        void handleImageUpload(e.target.files?.[0], setNewThumb, 720);
-                        e.target.value = '';
-                      }}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => newLogoRef.current?.click()}
-                      className="flex-1 h-11 px-2.5 rounded-xl ksl-ghost-btn text-xs font-semibold text-amber-200 cursor-pointer"
-                    >
-                      {newLogo ? 'Icon Set' : 'Icon'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => newThumbRef.current?.click()}
-                      className="flex-1 h-11 px-2.5 rounded-xl ksl-ghost-btn text-xs font-semibold text-sky-200 cursor-pointer"
-                    >
-                      {newThumb ? 'Thumb Set' : 'Thumb'}
-                    </button>
-                    <button
-                      type="submit"
-                      className="h-11 px-4 rounded-xl nova-open-btn text-xs font-bold text-white cursor-pointer"
-                    >
-                      Add
-                    </button>
-                  </div>
-                </div>
-              </form>
-
-              {/* Category Filter + Search */}
-              <div className="flex flex-col md:flex-row gap-3 md:items-center justify-between">
-                <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
-                  {['All', ...STORE_CATEGORIES].map((cat) => (
-                    <button
-                      key={cat}
-                      type="button"
-                      onClick={() => setCatFilter(cat)}
-                      className={`min-h-[36px] px-3 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer ${
-                        catFilter === cat
-                          ? 'bg-amber-500/22 border border-amber-400/55 text-amber-200'
-                          : 'bg-white/5 border border-white/10 text-slate-300'
-                      }`}
-                    >
-                      {cat}
-                    </button>
-                  ))}
-                </div>
-                <div className="flex gap-2 shrink-0">
-                  <input
-                    type="search"
-                    value={itemSearch}
-                    onChange={(e) => setItemSearch(e.target.value)}
-                    placeholder="Filter items..."
-                    className="h-10 rounded-xl bg-[#040711] border border-slate-700 px-3 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onResetApps();
-                      showToast('Reset store items to defaults.');
-                    }}
-                    className="h-10 px-3 rounded-xl ksl-ghost-btn text-xs font-semibold text-sky-200 flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    Defaults
-                  </button>
-                </div>
+                  );
+                })}
               </div>
+            )}
+          </div>
+        )}
 
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                {filteredItems.map((item) => (
-                  <ItemEditorCard
-                    key={item.id}
-                    item={item}
-                    onUpdate={(patch) => {
-                      onUpdateApp(item.id, patch);
-                      showToast(`Saved ${patch.name ?? item.name}.`);
-                    }}
-                    onDuplicate={() => {
-                      onDuplicateApp(item.id);
-                      showToast(`Duplicated ${item.name}.`);
-                    }}
-                    onMove={(dir) => onMoveAppOrder(item.id, dir)}
-                    onDelete={() => {
-                      onDeleteApp(item.id);
-                      showToast(`Deleted ${item.name}.`);
-                    }}
-                  />
-                ))}
-              </div>
-            </section>
-          )}
-
-          {/* TAB 4: FIRST PAGE & BANNERS */}
-          {tab === 'banners' && (
-            <form onSubmit={handleSaveSettings} className="space-y-5">
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {/* Store Logo */}
-                <div className="ksl-panel rounded-2xl p-5 flex items-center gap-4">
-                  <div className="w-20 h-20 rounded-2xl bg-[#050a18] ring-1 ring-amber-400/50 overflow-hidden shrink-0">
-                    <img
-                      src={draft.storeLogoDataUrl || GENERATED_ASSETS.logoMark}
-                      alt="Brand Logo"
-                      className="w-full h-full object-cover"
-                    />
-                  </div>
-                  <div className="flex-1 space-y-2">
-                    <h4 className="font-display text-sm font-bold text-white">
-                      Brand Logo
-                    </h4>
-                    <input
-                      ref={storeLogoInputRef}
-                      type="file"
-                      accept="image/*"
-                      className="hidden"
-                      onChange={(e) => {
-                        void handleImageUpload(
-                          e.target.files?.[0],
-                          (url) => setDraft((d) => ({...d, storeLogoDataUrl: url})),
-                          320
-                        );
-                        e.target.value = '';
-                      }}
-                    />
-                    <div className="flex gap-2">
-                      <button
-                        type="button"
-                        onClick={() => storeLogoInputRef.current?.click()}
-                        className="min-h-[38px] px-3 rounded-xl nova-open-btn text-white text-xs font-bold cursor-pointer"
-                      >
-                        Upload Logo
-                      </button>
-                      {draft.storeLogoDataUrl && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setDraft((d) => ({...d, storeLogoDataUrl: undefined}))
-                          }
-                          className="min-h-[38px] px-3 rounded-xl ksl-ghost-btn text-rose-300 text-xs font-semibold cursor-pointer"
-                        >
-                          Reset
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </div>
-
-                {/* First Page Entry Banner */}
-                <div className="ksl-panel rounded-2xl p-5 flex items-center gap-4">
-                  <div className="w-28 h-20 rounded-xl bg-[#050a18] border border-sky-400/35 overflow-hidden shrink-0">
-                    <img
-                      src={draft.entryBannerDataUrl || GENERATED_ASSETS.entryBackdrop}
-                      alt="Entry Banner"
-                      className="w-full h-full object-cover"
-                    />
-                  </div>
-                  <div className="flex-1 space-y-2">
-                    <h4 className="font-display text-sm font-bold text-white">
-                      First Page Hero Banner
-                    </h4>
-                    <input
-                      ref={entryBannerInputRef}
-                      type="file"
-                      accept="image/*"
-                      className="hidden"
-                      onChange={(e) => {
-                        void handleImageUpload(
-                          e.target.files?.[0],
-                          (url) => setDraft((d) => ({...d, entryBannerDataUrl: url})),
-                          960
-                        );
-                        e.target.value = '';
-                      }}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => entryBannerInputRef.current?.click()}
-                      className="min-h-[38px] px-3 rounded-xl nova-open-btn text-white text-xs font-bold cursor-pointer"
-                    >
-                      Upload Entry Banner
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              <div className="ksl-panel rounded-2xl p-5 grid grid-cols-1 md:grid-cols-2 gap-4">
-                <Field
-                  label="First Page Headline"
-                  value={draft.entryTitle}
-                  onChange={(v) => setDraft((d) => ({...d, entryTitle: v}))}
-                />
-                <Field
-                  label="App / Portal Name"
-                  value={draft.appName}
-                  onChange={(v) => setDraft((d) => ({...d, appName: v}))}
-                />
-                <Field
-                  label="First Page Subtitle"
-                  value={draft.entrySubtitle}
-                  onChange={(v) => setDraft((d) => ({...d, entrySubtitle: v}))}
-                />
-                <Field
-                  label="Announcement / Top Bar Text"
-                  value={draft.popupText}
-                  onChange={(v) => setDraft((d) => ({...d, popupText: v}))}
-                />
-                <Field
-                  label="Limited Offer Pill Text"
-                  value={draft.limitedOfferText || 'LIMITED OFFER'}
-                  onChange={(v) => setDraft((d) => ({...d, limitedOfferText: v}))}
-                />
-                <Field
-                  label="Refer & Earn Button Label"
-                  value={draft.referRewardText || 'Refer & Earn ₹50'}
-                  onChange={(v) => setDraft((d) => ({...d, referRewardText: v}))}
-                />
-                <Field
-                  label="Owner Display Name"
-                  value={draft.ownerName}
-                  onChange={(v) => setDraft((d) => ({...d, ownerName: v}))}
-                />
-                <Field
-                  label="Footer Copyright Text"
-                  value={draft.footerText}
-                  onChange={(v) => setDraft((d) => ({...d, footerText: v}))}
-                />
-                <div className="md:col-span-2">
-                  <Field
-                    label="Refer & Earn Details"
-                    value={draft.referNote || ''}
-                    onChange={(v) => setDraft((d) => ({...d, referNote: v}))}
-                  />
-                </div>
-                <div className="md:col-span-2">
-                  <Field
-                    label="Owner Note (Updates Tab)"
-                    value={draft.ownerNote}
-                    onChange={(v) => setDraft((d) => ({...d, ownerNote: v}))}
-                  />
-                </div>
-              </div>
-
-              {/* Store Carousel Slides Manager */}
-              <div className="ksl-panel rounded-2xl p-5 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h4 className="font-display text-base font-bold text-white">
-                      Store Hero Carousel Slides
-                    </h4>
-                    <p className="text-xs text-slate-400">
-                      Add, edit, or upload custom slides shown at the top of the Store.
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const nextSlide: HeroSlide = {
-                        id: `slide-${Date.now()}`,
-                        image: GENERATED_ASSETS.heroMain,
-                        title: 'New Banner Slide',
-                        subtitle: 'Edit title, subtitle or upload a custom banner image',
-                      };
-                      setDraft((d) => ({...d, heroSlides: [...slides, nextSlide]}));
-                    }}
-                    className="min-h-[38px] px-3.5 rounded-xl ksl-ghost-btn text-amber-200 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    Add Slide
-                  </button>
-                </div>
-
-                <div className="space-y-3">
-                  {slides.map((slide, idx) => (
-                    <SlideEditorRow
-                      key={slide.id}
-                      slide={slide}
-                      index={idx}
-                      onChange={(patch) => updateSlide(slide.id, patch)}
-                      onDelete={() =>
-                        setDraft((d) => ({
-                          ...d,
-                          heroSlides: slides.filter((s) => s.id !== slide.id),
-                        }))
-                      }
-                    />
-                  ))}
-                </div>
-              </div>
-
+        {/* ==================== 3. STORE CONTENT & MULTI-SERVER ==================== */}
+        {tab === 'content' && (
+          <div className="space-y-4">
+            {/* Top Controls */}
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
               <button
-                type="submit"
-                className="min-h-[48px] px-8 rounded-xl nova-open-btn text-white text-sm font-bold flex items-center gap-2 cursor-pointer"
+                type="button"
+                onClick={() => {
+                  setEditingAppId(null);
+                  setAppForm(createEmptyApp(catFilter === 'ALL' ? 'Apps' : catFilter));
+                  setShowAddForm((v) => !v);
+                }}
+                className="min-h-[42px] px-4 rounded-full bg-gradient-to-r from-amber-300 via-amber-400 to-orange-500 text-slate-950 font-display text-xs font-extrabold uppercase flex items-center gap-1.5 cursor-pointer"
               >
-                <Save className="w-4 h-4" />
-                Save Banners &amp; First Page
+                <Plus className="w-4 h-4" strokeWidth={2.8} />
+                {showAddForm && !editingAppId ? 'Close Form' : 'Add New App / Item'}
               </button>
-            </form>
-          )}
 
-          {/* TAB 5: KEYS & VIP */}
-          {tab === 'keys' && (
-            <form onSubmit={handleSaveSettings} className="space-y-5">
-              <div className="ksl-panel rounded-2xl p-5 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <h3 className="font-display text-base font-bold text-white flex items-center gap-2">
-                      <KeyRound className="w-4 h-4 text-amber-300" />
-                      Optional 48-Hour Key Verification Gate
-                    </h3>
-                    <p className="text-xs text-slate-400 mt-0.5">
-                      When ON, tapping any store item opens the key verification modal.
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setDraft((d) => ({...d, keySystemEnabled: !d.keySystemEnabled}))
-                    }
-                    className={`min-h-[40px] px-4 rounded-xl text-xs font-bold border cursor-pointer ${
-                      draft.keySystemEnabled
-                        ? 'bg-emerald-500/20 border-emerald-400/55 text-emerald-200'
-                        : 'bg-slate-800 border-slate-600 text-slate-300'
-                    }`}
-                  >
-                    {draft.keySystemEnabled ? 'Key System ON' : 'Key System OFF'}
-                  </button>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <Field
-                    label="Validity Hours"
-                    value={String(draft.keyDurationHours)}
-                    onChange={(v) =>
-                      setDraft((d) => ({
-                        ...d,
-                        keyDurationHours: Math.max(1, Number(v) || 48),
-                      }))
-                    }
-                  />
-                  <Field
-                    label="Key Prefix"
-                    value={draft.keyPrefix}
-                    onChange={(v) =>
-                      setDraft((d) => ({...d, keyPrefix: cleanPrefix(v)}))
-                    }
-                  />
-                  <div>
-                    <label className="block text-xs font-semibold text-amber-100/85 mb-1.5">
-                      Unlock Scope
-                    </label>
-                    <select
-                      value={draft.keyScope}
-                      onChange={(e) =>
-                        setDraft((d) => ({
-                          ...d,
-                          keyScope: e.target.value === 'per-app' ? 'per-app' : 'global',
-                        }))
-                      }
-                      className="w-full h-11 rounded-xl bg-[#040711] border border-slate-700 px-3 text-sm text-white"
-                    >
-                      <option value="global">Global (All Items)</option>
-                      <option value="per-app">Per-Item</option>
-                    </select>
-                  </div>
-                </div>
-              </div>
-
-              {/* Direct VIP Key */}
-              <div className="rounded-2xl border border-amber-400/50 bg-[#1a1306]/85 p-5 space-y-3">
-                <h4 className="font-display text-sm font-bold text-amber-200 flex items-center gap-2">
-                  <Crown className="w-4 h-4 text-amber-400" />
-                  Direct VIP Key (No Free Key Generate Needed)
-                </h4>
-                <div className="flex flex-col sm:flex-row gap-2">
-                  <input
-                    type="text"
-                    value={draft.vipKey || ''}
-                    onChange={(e) =>
-                      setDraft((d) => ({
-                        ...d,
-                        vipKey: e.target.value.toUpperCase().replace(/\s+/g, ''),
-                      }))
-                    }
-                    placeholder={`e.g. ${cleanPrefix(draft.keyPrefix)}-VIP-2026`}
-                    className="flex-1 h-11 rounded-xl bg-[#040711] border border-amber-400/45 px-3.5 font-mono text-sm font-bold text-amber-200"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const created = generateKeyCode(`${cleanPrefix(draft.keyPrefix)}V`);
-                      setDraft((d) => ({...d, vipKey: created}));
-                    }}
-                    className="h-11 px-3 rounded-xl ksl-ghost-btn text-white text-xs font-bold cursor-pointer"
-                  >
-                    Auto
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const cleanVip = normalizeKeyInput(draft.vipKey || '');
-                      setDraft((d) => ({...d, vipKey: cleanVip}));
-                      onUpdateSettings({vipKey: cleanVip});
-                      showToast(cleanVip ? `VIP Key saved: ${cleanVip}` : 'VIP Key disabled.');
-                    }}
-                    className="h-11 px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#1b1102] text-xs font-extrabold cursor-pointer"
-                  >
-                    Save VIP Key
-                  </button>
-                </div>
-              </div>
-
-              <div className="ksl-panel rounded-2xl p-5 grid grid-cols-1 md:grid-cols-2 gap-4">
-                <Field
-                  label="Global VIP Key Generator URL"
-                  value={draft.keyGeneratorUrl}
-                  onChange={(v) => setDraft((d) => ({...d, keyGeneratorUrl: v}))}
-                  placeholder="https://your-shortlink.com/..."
-                />
-                <Field
-                  label="How-To Tutorial Video URL"
-                  value={draft.keyTutorialUrl}
-                  onChange={(v) => setDraft((d) => ({...d, keyTutorialUrl: v}))}
-                  placeholder="https://youtube.com/watch?v=..."
-                />
-              </div>
-
-              <div className="ksl-panel rounded-2xl p-5 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h4 className="font-display text-sm font-bold text-white">
-                    Valid Free Keys &amp; Return Links
-                  </h4>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const created = generateKeyCode(draft.keyPrefix || 'KSL');
-                      const next = [created, ...parseValidKeys(draft.keyValidCodes)].join(', ');
-                      setDraft((d) => ({...d, keyValidCodes: next}));
-                      showToast(`Generated ${created} — tap Save Key Settings.`);
-                    }}
-                    className="min-h-[38px] px-3.5 rounded-xl nova-open-btn text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    Generate Key
-                  </button>
-                </div>
-
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    value={newKeyInput}
-                    onChange={(e) => setNewKeyInput(e.target.value.toUpperCase())}
-                    placeholder="Add custom key..."
-                    className="flex-1 h-10 rounded-xl bg-[#040711] border border-slate-700 px-3 font-mono text-xs text-white"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const cleaned = normalizeKeyInput(newKeyInput);
-                      if (!cleaned) return;
-                      const existing = parseValidKeys(draft.keyValidCodes);
-                      if (!existing.includes(cleaned)) {
-                        setDraft((d) => ({
-                          ...d,
-                          keyValidCodes: [cleaned, ...existing].join(', '),
-                        }));
-                      }
-                      setNewKeyInput('');
-                    }}
-                    className="h-10 px-4 rounded-xl bg-emerald-600 text-white text-xs font-bold cursor-pointer"
-                  >
-                    Add
-                  </button>
-                </div>
-
-                <div className="space-y-2">
-                  {parseValidKeys(draft.keyValidCodes).map((k) => {
-                    const ret = buildAutoUnlockUrl(k);
-                    return (
-                      <div
-                        key={k}
-                        className="rounded-xl bg-[#040711] border border-slate-800 px-3 py-2 flex flex-wrap items-center justify-between gap-2"
-                      >
-                        <div className="min-w-0">
-                          <p className="font-mono text-xs font-bold text-amber-300">{k}</p>
-                          <p className="font-mono text-[10px] text-slate-500 truncate">{ret}</p>
-                        </div>
-                        <div className="flex gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              void navigator.clipboard?.writeText(ret);
-                              showToast('Return link copied!');
-                            }}
-                            className="min-h-[32px] px-2.5 rounded-lg ksl-ghost-btn text-emerald-200 text-[11px] font-semibold cursor-pointer"
-                          >
-                            Return Link
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setDraft((d) => ({
-                                ...d,
-                                keyValidCodes: parseValidKeys(d.keyValidCodes)
-                                  .filter((x) => x !== k)
-                                  .join(', '),
-                              }))
-                            }
-                            aria-label={`Delete ${k}`}
-                            className="min-w-[32px] min-h-[32px] rounded-lg bg-rose-500/15 text-rose-300 flex items-center justify-center cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="flex flex-wrap gap-3">
+              <div className="flex flex-wrap gap-1.5">
                 <button
-                  type="submit"
-                  className="min-h-[48px] px-8 rounded-xl nova-open-btn text-white text-sm font-bold flex items-center gap-2 cursor-pointer"
+                  type="button"
+                  onClick={() => {
+                    void onBulkSetCategoryBadge(catFilter, 'VIP');
+                    showToast(`${catFilter} marked VIP!`);
+                  }}
+                  className="min-h-[34px] px-3 rounded-full bg-amber-500/20 border border-amber-400/40 text-[11px] font-bold text-amber-200 cursor-pointer"
                 >
-                  <Save className="w-4 h-4" />
-                  Save Key Settings
+                  Mark {catFilter} VIP
                 </button>
                 <button
                   type="button"
                   onClick={() => {
-                    clearAllUnlocks();
-                    showToast('Device key unlock reset for testing.');
+                    void onBulkSetCategoryBadge(catFilter, 'FREE');
+                    showToast(`${catFilter} marked FREE!`);
                   }}
-                  className="min-h-[48px] px-5 rounded-xl ksl-ghost-btn text-amber-200 text-xs font-bold cursor-pointer"
+                  className="min-h-[34px] px-3 rounded-full bg-emerald-500/18 border border-emerald-400/35 text-[11px] font-bold text-emerald-200 cursor-pointer"
                 >
-                  Lock My Device (Test)
+                  Mark {catFilter} FREE
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void onBulkSetAppsEnabled(catFilter, true);
+                    showToast(`${catFilter} visible!`);
+                  }}
+                  className="min-h-[34px] px-3 rounded-full bg-white/8 text-[11px] font-bold text-white cursor-pointer"
+                >
+                  Show All
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void onBulkSetAppsEnabled(catFilter, false);
+                    showToast(`${catFilter} hidden!`);
+                  }}
+                  className="min-h-[34px] px-3 rounded-full bg-white/8 text-[11px] font-bold text-slate-300 cursor-pointer"
+                >
+                  Hide All
                 </button>
               </div>
-            </form>
-          )}
+            </div>
 
-          {/* TAB 6: SETTINGS & BACKUP */}
-          {tab === 'settings' && (
-            <form onSubmit={handleSaveSettings} className="space-y-5">
-              {/* Maintenance Mode Card */}
-              <div
-                className={`rounded-2xl border p-5 space-y-4 ${
-                  settings.maintenanceMode
-                    ? 'border-rose-400/55 bg-rose-950/35'
-                    : 'border-amber-400/35 bg-[#0a0f1f]'
-                }`}
+            {/* Add / Edit Item Form with Multi-Server Manager */}
+            {showAddForm && (
+              <form
+                onSubmit={handleSaveItem}
+                className="rounded-2xl bg-[#14110b] border border-amber-500/40 p-4 sm:p-5 space-y-4"
               >
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <h4 className="font-display text-base font-bold text-white flex items-center gap-2">
-                      <Wrench className="w-4 h-4 text-amber-300" />
-                      Maintenance Mode (App OFF / ON)
-                    </h4>
-                    <p className="text-xs text-slate-400 mt-0.5">
-                      Turn ON to take the student store offline immediately. /admin stays open.
-                    </p>
-                  </div>
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="font-display text-base font-extrabold text-amber-200">
+                    {editingAppId ? 'Edit App / Item' : 'Add New App / Item'}
+                  </h2>
                   <button
                     type="button"
                     onClick={() => {
-                      const next = !settings.maintenanceMode;
-                      setDraft((d) => ({...d, maintenanceMode: next}));
-                      onUpdateSettings({maintenanceMode: next});
-                      showToast(next ? 'Maintenance Mode ON.' : 'App is LIVE!');
+                      setShowAddForm(false);
+                      setEditingAppId(null);
                     }}
-                    className={`min-h-[40px] px-4 rounded-xl text-xs font-bold border cursor-pointer ${
-                      settings.maintenanceMode
-                        ? 'bg-rose-500/25 border-rose-400 text-rose-100'
-                        : 'bg-emerald-500/20 border-emerald-400/55 text-emerald-200'
-                    }`}
+                    className="w-8 h-8 rounded-full bg-white/8 text-slate-300 flex items-center justify-center cursor-pointer"
                   >
-                    {settings.maintenanceMode ? 'ON (App OFF)' : 'OFF (App Live)'}
+                    <X className="w-4 h-4" />
                   </button>
                 </div>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  <Field
-                    label="Maintenance Title"
-                    value={draft.maintenanceTitle ?? ''}
-                    onChange={(v) => setDraft((d) => ({...d, maintenanceTitle: v}))}
-                  />
-                  <Field
-                    label="Return Time (Optional)"
-                    value={draft.maintenanceEta ?? ''}
-                    onChange={(v) => setDraft((d) => ({...d, maintenanceEta: v}))}
-                    placeholder="e.g. Today 8:00 PM"
-                  />
-                </div>
-                <Field
-                  label="Maintenance Message"
-                  value={draft.maintenanceMessage ?? ''}
-                  onChange={(v) => setDraft((d) => ({...d, maintenanceMessage: v}))}
-                />
-              </div>
 
-              {/* Payment QR & Access Codes */}
-              <div className="ksl-panel rounded-2xl p-5 grid grid-cols-1 md:grid-cols-12 gap-5 items-start">
-                <div className="md:col-span-4 flex flex-col items-center text-center gap-3">
-                  <h4 className="font-display text-sm font-bold text-white">
-                    Payment QR Image
-                  </h4>
-                  <div className="w-36 h-36 rounded-2xl bg-white p-2 flex items-center justify-center overflow-hidden">
-                    {draft.paymentQrDataUrl ? (
-                      <img
-                        src={draft.paymentQrDataUrl}
-                        alt="Uploaded QR"
-                        className="w-full h-full object-contain"
-                      />
-                    ) : (
-                      <span className="text-[11px] text-slate-600 font-semibold">
-                        Auto UPI QR ({draft.upiId})
-                      </span>
-                    )}
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                  <Field
+                    label="Name *"
+                    value={appForm.name}
+                    onChange={(v) => setAppForm((f) => ({...f, name: v}))}
+                    placeholder="e.g. Target Board"
+                  />
+                  <Field
+                    label="Subtitle"
+                    value={appForm.subtitle || ''}
+                    onChange={(v) => setAppForm((f) => ({...f, subtitle: v}))}
+                    placeholder="Short description"
+                  />
+                  <label className="block">
+                    <span className="block text-[10px] font-extrabold uppercase tracking-wider text-amber-300/85 mb-1">
+                      Category
+                    </span>
+                    <select
+                      value={appForm.category || 'Apps'}
+                      onChange={(e) => {
+                        const nextCat = e.target.value as StoreCategory;
+                        setAppForm((f) => ({
+                          ...f,
+                          category: nextCat,
+                          cardStyle: nextCat === 'Apps' ? 'icon' : 'thumbnail',
+                        }));
+                      }}
+                      className="w-full min-h-[42px] rounded-xl bg-black/60 border border-white/15 px-3 text-xs font-bold text-white outline-none"
+                    >
+                      {STORE_CATEGORIES.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label className="block">
+                    <span className="block text-[10px] font-extrabold uppercase tracking-wider text-amber-300/85 mb-1">
+                      Viewer Mode
+                    </span>
+                    <select
+                      value={appForm.viewerMode || 'proxy'}
+                      onChange={(e) =>
+                        setAppForm((f) => ({
+                          ...f,
+                          viewerMode: e.target.value as ViewerMode,
+                        }))
+                      }
+                      className="w-full min-h-[42px] rounded-xl bg-black/60 border border-white/15 px-3 text-xs font-bold text-white outline-none"
+                    >
+                      <option value="proxy">Hidden Proxy (Blocks TG/WA)</option>
+                      <option value="direct">Direct Hidden Frame</option>
+                      <option value="video">Video / Stream Player</option>
+                      <option value="pdf">PDF Reader</option>
+                    </select>
+                  </label>
+
+                  <label className="block">
+                    <span className="block text-[10px] font-extrabold uppercase tracking-wider text-amber-300/85 mb-1">
+                      Card Style
+                    </span>
+                    <select
+                      value={appForm.cardStyle || 'icon'}
+                      onChange={(e) =>
+                        setAppForm((f) => ({
+                          ...f,
+                          cardStyle: e.target.value as 'icon' | 'thumbnail',
+                        }))
+                      }
+                      className="w-full min-h-[42px] rounded-xl bg-black/60 border border-white/15 px-3 text-xs font-bold text-white outline-none"
+                    >
+                      <option value="icon">Icon Card (Apps Grid)</option>
+                      <option value="thumbnail">16:9 Thumbnail Card</option>
+                    </select>
+                  </label>
+
+                  <label className="block">
+                    <span className="block text-[10px] font-extrabold uppercase tracking-wider text-amber-300/85 mb-1">
+                      Icon Preset
+                    </span>
+                    <select
+                      value={appForm.iconKey}
+                      onChange={(e) =>
+                        setAppForm((f) => ({...f, iconKey: e.target.value}))
+                      }
+                      className="w-full min-h-[42px] rounded-xl bg-black/60 border border-white/15 px-3 text-xs font-bold text-white outline-none"
+                    >
+                      {ICON_OPTIONS.map((o) => (
+                        <option key={o.key} value={o.key}>
+                          {o.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+
+                {/* Badge Presets */}
+                <div className="space-y-1.5">
+                  <span className="block text-[10px] font-extrabold uppercase tracking-wider text-amber-300/85">
+                    Badge Text
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {BADGE_PRESETS.map((b) => (
+                      <button
+                        key={b}
+                        type="button"
+                        onClick={() => setAppForm((f) => ({...f, badgeText: b}))}
+                        className={`min-h-[30px] px-3 rounded-full text-[11px] font-extrabold cursor-pointer ${
+                          appForm.badgeText === b
+                            ? b === 'VIP'
+                              ? 'bg-gradient-to-r from-amber-500 to-orange-600 text-white'
+                              : 'bg-emerald-500 text-slate-950'
+                            : 'bg-white/8 text-slate-300'
+                        }`}
+                      >
+                        {b}
+                      </button>
+                    ))}
+                    <input
+                      type="text"
+                      value={appForm.badgeText}
+                      onChange={(e) =>
+                        setAppForm((f) => ({...f, badgeText: e.target.value}))
+                      }
+                      placeholder="Custom"
+                      className="min-h-[30px] w-24 rounded-full bg-black/60 border border-white/15 px-3 text-[11px] font-bold text-white outline-none"
+                    />
                   </div>
+                </div>
+
+                {/* Multi-Server Links Manager */}
+                <div className="rounded-xl bg-black/45 border border-white/10 p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-extrabold text-amber-200 flex items-center gap-1.5">
+                      <Server className="w-3.5 h-3.5 text-amber-400" />
+                      Server Links (Hidden in-app player)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAppForm((f) => ({
+                          ...f,
+                          servers: [
+                            ...(f.servers || []),
+                            {
+                              id: `srv_${Date.now()}`,
+                              label: `Server ${(f.servers?.length || 0) + 1}`,
+                              url: '',
+                            },
+                          ],
+                        }))
+                      }
+                      className="min-h-[28px] px-2.5 rounded-full bg-amber-500/20 border border-amber-400/35 text-[11px] font-bold text-amber-200 cursor-pointer"
+                    >
+                      + Add Server
+                    </button>
+                  </div>
+
+                  {(appForm.servers || []).map((srv, idx) => (
+                    <div key={srv.id || idx} className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                      <input
+                        type="text"
+                        value={srv.label}
+                        onChange={(e) =>
+                          setAppForm((f) => ({
+                            ...f,
+                            servers: (f.servers || []).map((it, i) =>
+                              i === idx ? {...it, label: e.target.value} : it
+                            ),
+                          }))
+                        }
+                        placeholder="Label (e.g. Server)"
+                        className="sm:col-span-3 min-h-[38px] rounded-xl bg-black/60 border border-white/15 px-3 text-xs font-bold text-white outline-none"
+                      />
+                      <input
+                        type="text"
+                        value={srv.url}
+                        onChange={(e) =>
+                          setAppForm((f) => ({
+                            ...f,
+                            url: idx === 0 ? e.target.value : f.url,
+                            servers: (f.servers || []).map((it, i) =>
+                              i === idx ? {...it, url: e.target.value} : it
+                            ),
+                          }))
+                        }
+                        placeholder="https://..."
+                        className="sm:col-span-8 min-h-[38px] rounded-xl bg-black/60 border border-white/15 px-3 text-xs font-mono text-white outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAppForm((f) => ({
+                            ...f,
+                            servers: (f.servers || []).filter((_, i) => i !== idx),
+                          }))
+                        }
+                        disabled={(appForm.servers || []).length <= 1}
+                        className="sm:col-span-1 min-h-[38px] rounded-xl bg-rose-500/18 text-rose-200 flex items-center justify-center cursor-pointer disabled:opacity-30"
+                        title="Remove server"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Upload Icon & Thumbnail */}
+                <div className="flex flex-wrap items-center gap-2.5">
                   <input
-                    ref={qrInputRef}
+                    ref={appIconInputRef}
                     type="file"
                     accept="image/*"
                     className="hidden"
                     onChange={(e) => {
-                      void handleImageUpload(
-                        e.target.files?.[0],
-                        (url) => setDraft((d) => ({...d, paymentQrDataUrl: url})),
-                        640
-                      );
+                      const file = e.target.files?.[0];
+                      if (file)
+                        void handleUploadImage(file, 360, (url) =>
+                          setAppForm((f) => ({...f, logoDataUrl: url}))
+                        );
                       e.target.value = '';
                     }}
                   />
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      onClick={() => qrInputRef.current?.click()}
-                      className="min-h-[38px] px-3 rounded-xl nova-open-btn text-white text-xs font-bold cursor-pointer"
-                    >
-                      Upload QR
-                    </button>
-                    {draft.paymentQrDataUrl && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setDraft((d) => ({...d, paymentQrDataUrl: undefined}))
-                        }
-                        className="min-h-[38px] px-3 rounded-xl ksl-ghost-btn text-rose-300 text-xs font-semibold cursor-pointer"
-                      >
-                        Reset
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                <div className="md:col-span-8 grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <Field
-                    label="UPI ID (Auto QR)"
-                    value={draft.upiId}
-                    onChange={(v) => setDraft((d) => ({...d, upiId: v}))}
+                  <input
+                    ref={appThumbInputRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file)
+                        void handleUploadImage(file, 880, (url) =>
+                          setAppForm((f) => ({...f, thumbnailDataUrl: url}))
+                        );
+                      e.target.value = '';
+                    }}
                   />
-                  <Field
-                    label="UPI Payee Name"
-                    value={draft.upiPayeeName}
-                    onChange={(v) => setDraft((d) => ({...d, upiPayeeName: v}))}
-                  />
-                  <Field
-                    label="Payment Amount (₹)"
-                    value={draft.paymentAmount}
-                    onChange={(v) => setDraft((d) => ({...d, paymentAmount: v}))}
-                  />
-                  <Field
-                    label="Student Access Code (Gate)"
-                    value={draft.accessCode}
-                    onChange={(v) => setDraft((d) => ({...d, accessCode: v}))}
-                  />
-                  <Field
-                    label="Admin Login Passcode"
-                    value={draft.adminCode}
-                    onChange={(v) => setDraft((d) => ({...d, adminCode: v}))}
-                  />
-                  <Field
-                    label="Android APK URL (Optional)"
-                    value={draft.webDownloadUrl ?? ''}
-                    onChange={(v) => setDraft((d) => ({...d, webDownloadUrl: v}))}
-                    placeholder="https://example.com/ksl.apk"
-                  />
-                </div>
-              </div>
-
-              {/* Telegram Links */}
-              <div className="ksl-panel rounded-2xl p-5 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h4 className="font-display text-sm font-bold text-white flex items-center gap-2">
-                    <Send className="w-4 h-4 text-sky-300" />
-                    Telegram Links &amp; Strip
-                  </h4>
+                  <button
+                    type="button"
+                    onClick={() => appIconInputRef.current?.click()}
+                    className="min-h-[36px] px-3 rounded-xl bg-white/8 hover:bg-white/14 text-xs font-bold text-white flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <ImagePlus className="w-3.5 h-3.5 text-amber-400" />
+                    {appForm.logoDataUrl ? 'Change Icon' : 'Upload Icon'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => appThumbInputRef.current?.click()}
+                    className="min-h-[36px] px-3 rounded-xl bg-white/8 hover:bg-white/14 text-xs font-bold text-white flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <ImagePlus className="w-3.5 h-3.5 text-sky-400" />
+                    {appForm.thumbnailDataUrl ? 'Change Thumbnail' : 'Upload Thumbnail'}
+                  </button>
                   <button
                     type="button"
                     onClick={() =>
-                      setDraft((d) => ({...d, showTelegramStrip: !d.showTelegramStrip}))
+                      setAppForm((f) => ({...f, enabled: f.enabled === false}))
                     }
-                    className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold border cursor-pointer ${
-                      draft.showTelegramStrip
-                        ? 'bg-sky-500/20 border-sky-400/50 text-sky-100'
-                        : 'bg-slate-800 border-slate-600 text-slate-300'
+                    className={`min-h-[36px] px-3 rounded-xl text-xs font-bold cursor-pointer ${
+                      appForm.enabled !== false
+                        ? 'bg-emerald-500/20 text-emerald-200'
+                        : 'bg-slate-700/50 text-slate-300'
                     }`}
                   >
-                    {draft.showTelegramStrip ? 'Ticker Visible' : 'Ticker Hidden'}
+                    {appForm.enabled !== false ? 'Visible' : 'Hidden'}
                   </button>
                 </div>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div className="flex gap-2 items-end">
-                    <div className="flex-1 min-w-0">
-                      <Field
-                        label="Telegram Channel Link"
-                        value={draft.telegramLink}
-                        onChange={(v) => setDraft((d) => ({...d, telegramLink: v}))}
-                      />
+
+                <button
+                  type="submit"
+                  className="w-full sm:w-auto min-h-[44px] px-6 rounded-full bg-gradient-to-r from-amber-300 via-amber-400 to-orange-500 text-slate-950 font-display text-xs font-extrabold uppercase flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Save className="w-4 h-4" />
+                  {editingAppId ? 'Update Item' : 'Save to Store'}
+                </button>
+              </form>
+            )}
+
+            {/* Category + Search + Style Filters */}
+            <div className="space-y-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <div className="sm:col-span-2 flex items-center gap-2 rounded-2xl bg-[#13100b] border border-white/12 px-3.5 min-h-[42px]">
+                  <Search className="w-4 h-4 text-slate-400" />
+                  <input
+                    type="text"
+                    value={itemSearch}
+                    onChange={(e) => setItemSearch(e.target.value)}
+                    placeholder="Search store items..."
+                    className="flex-1 bg-transparent text-xs text-white outline-none"
+                  />
+                </div>
+                <select
+                  value={styleFilter}
+                  onChange={(e) => setStyleFilter(e.target.value as ItemStyleFilter)}
+                  className="min-h-[42px] rounded-2xl bg-[#13100b] border border-white/12 px-3 text-xs font-bold text-white outline-none"
+                >
+                  <option value="all">All Items</option>
+                  <option value="vip">VIP Only</option>
+                  <option value="free">FREE Only</option>
+                  <option value="hidden">Hidden Only</option>
+                </select>
+              </div>
+
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
+                <button
+                  type="button"
+                  onClick={() => setCatFilter('ALL')}
+                  className={`shrink-0 min-h-[32px] px-3 rounded-full text-[11px] font-bold cursor-pointer ${
+                    catFilter === 'ALL'
+                      ? 'bg-amber-400 text-slate-950'
+                      : 'bg-white/8 text-slate-300'
+                  }`}
+                >
+                  ALL ({apps.length})
+                </button>
+                {STORE_CATEGORIES.map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    onClick={() => setCatFilter(c)}
+                    className={`shrink-0 min-h-[32px] px-3 rounded-full text-[11px] font-bold cursor-pointer whitespace-nowrap ${
+                      catFilter === c
+                        ? 'bg-amber-400 text-slate-950'
+                        : 'bg-white/8 text-slate-300'
+                    }`}
+                  >
+                    {c} ({categoryCounts.get(c) || 0})
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Items List */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {filteredApps.map((item) => {
+                const isVip = (item.badgeText || '').toUpperCase().includes('VIP');
+                const srvCount = Math.max(
+                  1,
+                  Array.isArray(item.servers)
+                    ? item.servers.filter((s) => s.url?.trim()).length
+                    : 1
+                );
+                return (
+                  <div
+                    key={item.id}
+                    className={`rounded-2xl p-3.5 border flex flex-col gap-3 ${
+                      item.enabled === false
+                        ? 'bg-[#0e0d0c] border-white/8 opacity-65'
+                        : isVip
+                          ? 'bg-[#15110a] border-amber-500/35'
+                          : 'bg-[#12100d] border-white/12'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <AppLogoMark app={item} size="sm" />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <h3 className="font-display text-sm font-extrabold text-white truncate">
+                            {item.name}
+                          </h3>
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[9px] font-extrabold uppercase ${
+                              isVip
+                                ? 'bg-gradient-to-r from-amber-500 to-orange-600 text-white'
+                                : 'bg-emerald-500 text-slate-950'
+                            }`}
+                          >
+                            {item.badgeText || 'FREE'}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-400 truncate mt-0.5">
+                          {item.category || 'Apps'} • {srvCount}{' '}
+                          {srvCount === 1 ? 'Server' : 'Servers'} •{' '}
+                          {item.cardStyle === 'icon' ? 'Icon' : 'Thumbnail'}
+                        </p>
+                      </div>
                     </div>
-                    <a
-                      href={normalizeTelegramUrl(draft.telegramLink)}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="h-11 px-3 rounded-xl ksl-ghost-btn text-sky-200 text-xs font-bold flex items-center gap-1"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                    </a>
-                  </div>
-                  <div className="flex gap-2 items-end">
-                    <div className="flex-1 min-w-0">
-                      <Field
-                        label="Telegram Support Link"
-                        value={draft.telegramSupportLink}
-                        onChange={(v) =>
-                          setDraft((d) => ({...d, telegramSupportLink: v}))
+
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => onMoveAppOrder(item.id, 'up')}
+                        className="min-h-[30px] px-2 rounded-lg bg-white/8 text-slate-300 cursor-pointer"
+                        title="Move Up"
+                      >
+                        <ArrowUp className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onMoveAppOrder(item.id, 'down')}
+                        className="min-h-[30px] px-2 rounded-lg bg-white/8 text-slate-300 cursor-pointer"
+                        title="Move Down"
+                      >
+                        <ArrowDown className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = isVip ? 'FREE' : 'VIP';
+                          onUpdateApp(item.id, {badgeText: next});
+                          showToast(`${item.name} → ${next}`);
+                        }}
+                        className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-extrabold flex items-center gap-1 cursor-pointer ${
+                          isVip
+                            ? 'bg-emerald-500/20 text-emerald-200'
+                            : 'bg-amber-500/20 text-amber-200'
+                        }`}
+                      >
+                        <Crown className="w-3 h-3" />
+                        {isVip ? 'Make FREE' : 'Make VIP'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateApp(item.id, {enabled: item.enabled === false})
                         }
-                      />
+                        className="min-h-[30px] px-2.5 rounded-lg bg-white/8 text-slate-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                      >
+                        {item.enabled === false ? (
+                          <Eye className="w-3 h-3" />
+                        ) : (
+                          <EyeOff className="w-3 h-3" />
+                        )}
+                        {item.enabled === false ? 'Show' : 'Hide'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openEditItem(item)}
+                        className="min-h-[30px] px-2.5 rounded-lg bg-sky-500/18 text-sky-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                      >
+                        <Pencil className="w-3 h-3" />
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onDuplicateApp(item.id);
+                          showToast('Duplicated!');
+                        }}
+                        className="min-h-[30px] px-2.5 rounded-lg bg-white/8 text-slate-300 text-[11px] font-bold cursor-pointer"
+                        title="Duplicate"
+                      >
+                        <Copy className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onDeleteApp(item.id);
+                          showToast('Item deleted.');
+                        }}
+                        className="min-h-[30px] px-2.5 rounded-lg bg-rose-500/18 text-rose-200 text-[11px] font-bold cursor-pointer"
+                        title="Delete"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
                     </div>
-                    <a
-                      href={normalizeTelegramUrl(
-                        draft.telegramSupportLink || draft.telegramLink
-                      )}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="h-11 px-3 rounded-xl ksl-ghost-btn text-sky-200 text-xs font-bold flex items-center gap-1"
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* ==================== 4. ENTRY PAGE & BANNERS ==================== */}
+        {tab === 'design' && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              {[
+                {
+                  label: 'Brand Logo',
+                  src: draft.storeLogoDataUrl || GENERATED_ASSETS.logoMark,
+                  ref: logoInputRef,
+                  onUpload: (u: string) => setDraft((d) => ({...d, storeLogoDataUrl: u})),
+                },
+                {
+                  label: 'Entry Backdrop',
+                  src: draft.entryBannerDataUrl || GENERATED_ASSETS.entryBackdrop,
+                  ref: entryBannerInputRef,
+                  onUpload: (u: string) => setDraft((d) => ({...d, entryBannerDataUrl: u})),
+                },
+                {
+                  label: 'Hero Banner',
+                  src: draft.heroBannerDataUrl || GENERATED_ASSETS.heroMain,
+                  ref: heroBannerInputRef,
+                  onUpload: (u: string) => setDraft((d) => ({...d, heroBannerDataUrl: u})),
+                },
+              ].map((b) => (
+                <div
+                  key={b.label}
+                  className="rounded-2xl bg-[#13100b] border border-amber-500/25 p-3.5 space-y-2.5"
+                >
+                  <p className="text-xs font-extrabold text-amber-200">{b.label}</p>
+                  <div className="w-full h-28 rounded-xl overflow-hidden bg-black/60 border border-white/10">
+                    <img
+                      src={b.src}
+                      alt={b.label}
+                      className="w-full h-full object-cover"
+                    />
+                  </div>
+                  <input
+                    ref={b.ref}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) void handleUploadImage(file, 960, b.onUpload);
+                      e.target.value = '';
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => b.ref.current?.click()}
+                    className="w-full min-h-[36px] rounded-xl bg-amber-500/18 hover:bg-amber-500/28 border border-amber-400/35 text-xs font-bold text-amber-200 cursor-pointer"
+                  >
+                    Upload {b.label}
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            <div className="rounded-2xl bg-[#13100b] border border-amber-500/25 p-4 grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <Field
+                label="App / Portal Name"
+                value={draft.appName}
+                onChange={(v) => setDraft((d) => ({...d, appName: v}))}
+              />
+              <Field
+                label="Entry Headline"
+                value={draft.entryTitle}
+                onChange={(v) => setDraft((d) => ({...d, entryTitle: v}))}
+              />
+              <Field
+                label="Entry Subtitle"
+                value={draft.entrySubtitle}
+                onChange={(v) => setDraft((d) => ({...d, entrySubtitle: v}))}
+              />
+              <Field
+                label="Official Notice Text"
+                value={draft.popupText}
+                onChange={(v) => setDraft((d) => ({...d, popupText: v}))}
+              />
+              <Field
+                label="Limited Offer Pill"
+                value={draft.limitedOfferText || 'LIMITED OFFER'}
+                onChange={(v) => setDraft((d) => ({...d, limitedOfferText: v}))}
+              />
+              <Field
+                label="Refer & Earn Button Label"
+                value={draft.referRewardText || 'Refer & Earn ₹50'}
+                onChange={(v) => setDraft((d) => ({...d, referRewardText: v}))}
+              />
+              <Field
+                label="Owner Name"
+                value={draft.ownerName}
+                onChange={(v) => setDraft((d) => ({...d, ownerName: v}))}
+              />
+              <Field
+                label="Footer Text"
+                value={draft.footerText}
+                onChange={(v) => setDraft((d) => ({...d, footerText: v}))}
+              />
+              <div className="sm:col-span-2">
+                <Field
+                  label="Refer & Earn Details"
+                  value={draft.referNote || ''}
+                  onChange={(v) => setDraft((d) => ({...d, referNote: v}))}
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <button
+                  type="button"
+                  onClick={() => handleSaveDraft('Entry Page & Banners saved!')}
+                  className="min-h-[44px] px-6 rounded-full bg-gradient-to-r from-amber-300 via-amber-400 to-orange-500 text-slate-950 font-display text-xs font-extrabold uppercase flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Save className="w-4 h-4" />
+                  Save Entry & Banners
+                </button>
+              </div>
+            </div>
+
+            {/* Carousel Slides */}
+            <div className="rounded-2xl bg-[#13100b] border border-white/10 p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-display text-sm font-extrabold text-amber-200">
+                  Carousel Slides ({(draft.heroSlides || []).length})
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next: HeroSlide = {
+                      id: `slide_${Date.now()}`,
+                      image: GENERATED_ASSETS.heroMain,
+                      title: 'New Offer',
+                      subtitle: 'Edit subtitle here',
+                    };
+                    setDraft((d) => ({
+                      ...d,
+                      heroSlides: [...(d.heroSlides || []), next],
+                    }));
+                  }}
+                  className="min-h-[32px] px-3 rounded-full bg-amber-500/20 text-amber-200 text-xs font-bold cursor-pointer"
+                >
+                  + Add Slide
+                </button>
+              </div>
+
+              {(draft.heroSlides || []).map((slide, idx) => (
+                <div
+                  key={slide.id}
+                  className="rounded-xl bg-black/45 border border-white/10 p-3 grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center"
+                >
+                  <input
+                    type="text"
+                    value={slide.title}
+                    onChange={(e) =>
+                      setDraft((d) => ({
+                        ...d,
+                        heroSlides: (d.heroSlides || []).map((s, i) =>
+                          i === idx ? {...s, title: e.target.value} : s
+                        ),
+                      }))
+                    }
+                    placeholder="Title"
+                    className="sm:col-span-4 min-h-[38px] rounded-xl bg-black/60 border border-white/15 px-3 text-xs text-white outline-none"
+                  />
+                  <input
+                    type="text"
+                    value={slide.subtitle}
+                    onChange={(e) =>
+                      setDraft((d) => ({
+                        ...d,
+                        heroSlides: (d.heroSlides || []).map((s, i) =>
+                          i === idx ? {...s, subtitle: e.target.value} : s
+                        ),
+                      }))
+                    }
+                    placeholder="Subtitle"
+                    className="sm:col-span-4 min-h-[38px] rounded-xl bg-black/60 border border-white/15 px-3 text-xs text-white outline-none"
+                  />
+                  <input
+                    type="text"
+                    value={slide.image}
+                    onChange={(e) =>
+                      setDraft((d) => ({
+                        ...d,
+                        heroSlides: (d.heroSlides || []).map((s, i) =>
+                          i === idx ? {...s, image: e.target.value} : s
+                        ),
+                      }))
+                    }
+                    placeholder="Image URL"
+                    className="sm:col-span-3 min-h-[38px] rounded-xl bg-black/60 border border-white/15 px-3 text-xs font-mono text-white outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDraft((d) => ({
+                        ...d,
+                        heroSlides: (d.heroSlides || []).filter((_, i) => i !== idx),
+                      }))
+                    }
+                    className="sm:col-span-1 min-h-[38px] rounded-xl bg-rose-500/20 text-rose-200 flex items-center justify-center cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* ==================== 5. VIP CONTROLS & PAYMENT ==================== */}
+        {tab === 'vip' && (
+          <div className="space-y-4">
+            {/* Access Code & Payment QR */}
+            <div className="rounded-2xl bg-[#13100b] border border-amber-500/35 p-4 space-y-4">
+              <h2 className="font-display text-base font-extrabold text-amber-200 flex items-center gap-2">
+                <Crown className="w-5 h-5 text-amber-400" />
+                VIP Access & Payment QR Settings
+              </h2>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div className="space-y-1">
+                  <span className="block text-[10px] font-extrabold uppercase tracking-wider text-amber-300/85">
+                    Student Access Code
+                  </span>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={draft.accessCode}
+                      onChange={(e) =>
+                        setDraft((d) => ({...d, accessCode: e.target.value}))
+                      }
+                      className="flex-1 min-h-[42px] rounded-xl bg-black/60 border border-white/15 px-3 text-sm font-mono font-bold text-amber-200 outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDraft((d) => ({
+                          ...d,
+                          accessCode: generateRandomCode('KSL'),
+                        }))
+                      }
+                      className="min-h-[42px] px-3 rounded-xl bg-amber-500/20 border border-amber-400/35 text-xs font-bold text-amber-200 cursor-pointer"
                     >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                    </a>
+                      Random
+                    </button>
                   </div>
                 </div>
+
                 <Field
-                  label="Ticker Marquee Text"
-                  value={draft.telegramText}
-                  onChange={(v) => setDraft((d) => ({...d, telegramText: v}))}
+                  label="Membership Fee (₹)"
+                  value={draft.paymentAmount}
+                  onChange={(v) => setDraft((d) => ({...d, paymentAmount: v}))}
+                  placeholder="199"
+                />
+                <Field
+                  label="UPI ID"
+                  value={draft.upiId}
+                  onChange={(v) => setDraft((d) => ({...d, upiId: v}))}
+                  placeholder="yourname@upi"
+                />
+                <Field
+                  label="UPI Payee Name"
+                  value={draft.upiPayeeName}
+                  onChange={(v) => setDraft((d) => ({...d, upiPayeeName: v}))}
                 />
               </div>
 
-              {/* Actions + Backup + Reset */}
-              <div className="flex flex-wrap items-center gap-3">
-                <button
-                  type="submit"
-                  className="min-h-[48px] px-8 rounded-xl nova-open-btn text-white text-sm font-bold flex items-center gap-2 cursor-pointer"
-                >
-                  <Save className="w-4 h-4" />
-                  Save All Settings
-                </button>
-                <button
-                  type="button"
-                  onClick={handleExport}
-                  className="min-h-[48px] px-5 rounded-xl ksl-ghost-btn text-sky-200 text-xs font-bold flex items-center gap-2 cursor-pointer"
-                >
-                  <Download className="w-4 h-4" />
-                  Export Backup
-                </button>
+              <div className="flex flex-wrap items-center gap-3 pt-1">
                 <input
-                  ref={importBackupRef}
+                  ref={qrInputRef}
                   type="file"
-                  accept="application/json,.json"
+                  accept="image/*"
                   className="hidden"
                   onChange={(e) => {
-                    void handleImport(e.target.files?.[0]);
+                    const file = e.target.files?.[0];
+                    if (file)
+                      void handleUploadImage(file, 720, (u) =>
+                        setDraft((d) => ({...d, paymentQrDataUrl: u}))
+                      );
                     e.target.value = '';
                   }}
                 />
                 <button
                   type="button"
-                  onClick={() => importBackupRef.current?.click()}
-                  className="min-h-[48px] px-5 rounded-xl ksl-ghost-btn text-amber-200 text-xs font-bold flex items-center gap-2 cursor-pointer"
+                  onClick={() => qrInputRef.current?.click()}
+                  className="min-h-[40px] px-4 rounded-xl bg-amber-500/20 border border-amber-400/40 text-xs font-bold text-amber-200 flex items-center gap-1.5 cursor-pointer"
                 >
-                  <Upload className="w-4 h-4" />
-                  Import Backup
+                  <Upload className="w-3.5 h-3.5" />
+                  Upload Custom Payment QR
                 </button>
-
-                {!confirmReset ? (
+                {draft.paymentQrDataUrl && (
                   <button
                     type="button"
-                    onClick={() => setConfirmReset(true)}
-                    className="min-h-[48px] px-5 rounded-xl border border-rose-500/40 bg-rose-950/35 hover:bg-rose-950/60 text-rose-200 text-xs font-bold flex items-center gap-2 cursor-pointer"
+                    onClick={() => setDraft((d) => ({...d, paymentQrDataUrl: ''}))}
+                    className="min-h-[40px] px-3 rounded-xl bg-white/8 text-xs font-bold text-slate-300 cursor-pointer"
                   >
-                    <RotateCcw className="w-4 h-4" />
-                    Factory Reset
+                    Use Auto UPI QR
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Telegram & Links */}
+            <div className="rounded-2xl bg-[#13100b] border border-sky-500/30 p-4 space-y-3.5">
+              <h3 className="font-display text-sm font-extrabold text-sky-200 flex items-center gap-2">
+                <Send className="w-4 h-4 text-sky-400" />
+                Official Telegram & APK Links
+              </h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <Field
+                  label="Official Telegram Channel URL"
+                  value={draft.telegramLink}
+                  onChange={(v) => setDraft((d) => ({...d, telegramLink: v}))}
+                />
+                <Field
+                  label="Support Telegram URL"
+                  value={draft.telegramSupportLink}
+                  onChange={(v) =>
+                    setDraft((d) => ({...d, telegramSupportLink: v}))
+                  }
+                />
+                <Field
+                  label="Scrolling Alert Text"
+                  value={draft.telegramText}
+                  onChange={(v) => setDraft((d) => ({...d, telegramText: v}))}
+                />
+                <Field
+                  label="Custom APK / Web Download URL"
+                  value={draft.webDownloadUrl || ''}
+                  onChange={(v) => setDraft((d) => ({...d, webDownloadUrl: v}))}
+                  placeholder="Optional APK link"
+                />
+              </div>
+            </div>
+
+            {/* Protection & Maintenance */}
+            <div className="rounded-2xl bg-[#13100b] border border-rose-500/30 p-4 space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-display text-sm font-extrabold text-rose-200 flex items-center gap-2">
+                  <ShieldBan className="w-4 h-4 text-rose-400" />
+                  Maintenance Mode & Blocker
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !draft.maintenanceMode;
+                    setDraft((d) => ({...d, maintenanceMode: next}));
+                    onUpdateSettings({maintenanceMode: next});
+                    showToast(next ? 'Maintenance ON (App OFF)' : 'App is LIVE!');
+                  }}
+                  className={`min-h-[36px] px-4 rounded-full text-xs font-extrabold cursor-pointer ${
+                    draft.maintenanceMode
+                      ? 'bg-rose-500 text-white'
+                      : 'bg-emerald-500/20 border border-emerald-400/40 text-emerald-200'
+                  }`}
+                >
+                  {draft.maintenanceMode ? 'ON (App OFF)' : 'OFF (App Live)'}
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <Field
+                  label="Maintenance Title"
+                  value={draft.maintenanceTitle || 'App Under Maintenance'}
+                  onChange={(v) => setDraft((d) => ({...d, maintenanceTitle: v}))}
+                />
+                <Field
+                  label="Expected Back (ETA)"
+                  value={draft.maintenanceEta || ''}
+                  onChange={(v) => setDraft((d) => ({...d, maintenanceEta: v}))}
+                  placeholder="e.g. Today 8:00 PM"
+                />
+                <div className="sm:col-span-2">
+                  <Field
+                    label="Maintenance Message"
+                    value={draft.maintenanceMessage || ''}
+                    onChange={(v) =>
+                      setDraft((d) => ({...d, maintenanceMessage: v}))
+                    }
+                  />
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleSaveDraft('All VIP Controls saved!')}
+                className="min-h-[44px] px-6 rounded-full bg-gradient-to-r from-amber-300 via-amber-400 to-orange-500 text-slate-950 font-display text-xs font-extrabold uppercase flex items-center gap-1.5 cursor-pointer"
+              >
+                <Save className="w-4 h-4" />
+                Save All VIP Settings
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* ==================== 6. SECURITY & BACKUP ==================== */}
+        {tab === 'backup' && (
+          <div className="space-y-4">
+            <div className="rounded-2xl bg-[#13100b] border border-amber-500/30 p-4 space-y-3.5">
+              <h2 className="font-display text-sm font-extrabold text-amber-200 flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-amber-400" />
+                Admin Passcode Security
+              </h2>
+              <div className="flex flex-wrap gap-2.5">
+                <input
+                  type="text"
+                  value={draft.adminCode}
+                  onChange={(e) =>
+                    setDraft((d) => ({...d, adminCode: e.target.value}))
+                  }
+                  className="flex-1 min-w-[200px] min-h-[42px] rounded-xl bg-black/60 border border-white/15 px-3 text-sm font-mono font-bold text-white outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => handleSaveDraft('Admin passcode updated!')}
+                  className="min-h-[42px] px-5 rounded-xl bg-amber-400 text-slate-950 font-display text-xs font-extrabold uppercase cursor-pointer"
+                >
+                  Update Passcode
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-400">
+                Last Synced:{' '}
+                {lastSyncedAt ? formatShortDate(lastSyncedAt) : 'Just now'} • Mode:{' '}
+                {syncMode === 'cloud' ? 'Cloud Sync' : 'Local Browser'}
+              </p>
+            </div>
+
+            <div className="rounded-2xl bg-[#13100b] border border-white/12 p-4 space-y-3">
+              <h3 className="font-display text-sm font-extrabold text-white">
+                Backup & Restore
+              </h3>
+              <div className="flex flex-wrap gap-2.5">
+                <button
+                  type="button"
+                  onClick={exportJsonFile}
+                  className="min-h-[40px] px-4 rounded-xl bg-emerald-500/20 border border-emerald-400/40 text-xs font-bold text-emerald-200 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  Download JSON Backup
+                </button>
+                <button
+                  type="button"
+                  onClick={exportMembersCsv}
+                  className="min-h-[40px] px-4 rounded-xl bg-sky-500/20 border border-sky-400/40 text-xs font-bold text-sky-200 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <FileSpreadsheet className="w-4 h-4" />
+                  Download Members CSV
+                </button>
+                <input
+                  ref={backupInputRef}
+                  type="file"
+                  accept="application/json"
+                  className="hidden"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    if (file) {
+                      const raw = await file.text();
+                      const ok = await onImportBackup(raw);
+                      showToast(ok ? 'Backup restored!' : 'Invalid JSON backup.');
+                    }
+                    e.target.value = '';
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => backupInputRef.current?.click()}
+                  className="min-h-[40px] px-4 rounded-xl bg-white/8 hover:bg-white/14 text-xs font-bold text-white flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Upload className="w-4 h-4" />
+                  Import JSON Backup
+                </button>
+              </div>
+            </div>
+
+            <div className="rounded-2xl bg-rose-950/35 border border-rose-500/40 p-4 space-y-3">
+              <h3 className="font-display text-sm font-extrabold text-rose-200 flex items-center gap-2">
+                <ShieldAlert className="w-4 h-4 text-rose-400" />
+                Danger Zone
+              </h3>
+              <div className="flex flex-wrap gap-2.5">
+                {!confirmResetApps ? (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmResetApps(true)}
+                    className="min-h-[40px] px-4 rounded-xl bg-amber-500/18 border border-amber-400/35 text-xs font-bold text-amber-200 cursor-pointer"
+                  >
+                    Reset Store Items to Default
                   </button>
                 ) : (
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
                       onClick={() => {
-                        void onFactoryReset().then(() => {
-                          setConfirmReset(false);
-                          showToast('App reset to fresh defaults.');
-                        });
+                        onResetApps();
+                        setConfirmResetApps(false);
+                        showToast('Default store items restored!');
                       }}
-                      className="min-h-[48px] px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer"
+                      className="min-h-[40px] px-4 rounded-xl bg-amber-500 text-slate-950 text-xs font-extrabold cursor-pointer"
                     >
-                      Confirm Reset
+                      Confirm Reset Items
                     </button>
                     <button
                       type="button"
-                      onClick={() => setConfirmReset(false)}
-                      className="min-h-[48px] px-4 rounded-xl ksl-ghost-btn text-slate-300 text-xs font-bold cursor-pointer"
+                      onClick={() => setConfirmResetApps(false)}
+                      className="min-h-[40px] px-3 rounded-xl bg-white/10 text-xs font-bold text-white cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+
+                {!confirmFactory ? (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmFactory(true)}
+                    className="min-h-[40px] px-4 rounded-xl bg-rose-500/25 border border-rose-500/45 text-xs font-bold text-rose-200 cursor-pointer"
+                  >
+                    Factory Reset Entire App
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await onFactoryReset();
+                        setConfirmFactory(false);
+                        showToast('Factory reset complete!');
+                      }}
+                      className="min-h-[40px] px-4 rounded-xl bg-rose-500 text-white text-xs font-extrabold cursor-pointer"
+                    >
+                      Yes, Reset Everything
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmFactory(false)}
+                      className="min-h-[40px] px-3 rounded-xl bg-white/10 text-xs font-bold text-white cursor-pointer"
                     >
                       Cancel
                     </button>
                   </div>
                 )}
               </div>
-            </form>
-          )}
-        </div>
-      </div>
+              <p className="text-[11px] text-slate-400">
+                Telegram Support:{' '}
+                <a
+                  href={normalizeTelegramUrl(settings.telegramLink)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-sky-300 underline"
+                >
+                  {settings.telegramLink}
+                </a>
+              </p>
+            </div>
+          </div>
+        )}
+      </main>
 
-      {/* Screenshot Preview Lightbox */}
-      {previewImg && (
+      {/* Screenshot Zoom Lightbox */}
+      {zoomScreenshot && (
         <div
-          className="fixed inset-0 z-[60] bg-black/92 flex items-center justify-center p-4"
-          onClick={() => setPreviewImg(null)}
+          className="fixed inset-0 z-50 bg-black/90 flex items-center justify-center p-4"
+          onClick={() => setZoomScreenshot(null)}
         >
           <button
             type="button"
-            onClick={() => setPreviewImg(null)}
-            aria-label="Close preview"
-            className="absolute top-4 right-4 min-w-[44px] min-h-[44px] rounded-full bg-white/15 text-white flex items-center justify-center cursor-pointer"
+            onClick={() => setZoomScreenshot(null)}
+            className="absolute top-4 right-4 w-10 h-10 rounded-full bg-white/12 text-white flex items-center justify-center cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
           <img
-            src={previewImg}
+            src={zoomScreenshot}
             alt="Payment screenshot"
-            className="max-w-full max-h-[86vh] rounded-2xl border border-amber-400/35 object-contain"
+            className="max-w-full max-h-[85dvh] rounded-2xl object-contain"
           />
+        </div>
+      )}
+
+      {/* Toast */}
+      {toast && (
+        <div
+          role="status"
+          className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[60] rounded-full bg-emerald-950/95 border border-emerald-400/55 px-5 py-2.5 text-xs font-extrabold text-emerald-100 shadow-2xl flex items-center gap-2"
+        >
+          <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+          <span>{toast}</span>
         </div>
       )}
     </div>
   );
 };
 
-const Field: React.FC<{
+interface FieldProps {
   label: string;
   value: string;
   onChange: (value: string) => void;
   placeholder?: string;
-}> = ({label, value, onChange, placeholder}) => (
-  <div>
-    <label className="block text-xs font-semibold text-amber-100/85 mb-1.5">
+}
+
+const Field: React.FC<FieldProps> = ({label, value, onChange, placeholder}) => (
+  <label className="block">
+    <span className="block text-[10px] font-extrabold uppercase tracking-wider text-amber-300/85 mb-1">
       {label}
-    </label>
+    </span>
     <input
       type="text"
       value={value}
       onChange={(e) => onChange(e.target.value)}
       placeholder={placeholder}
-      className="w-full h-11 rounded-xl bg-[#040711] border border-slate-700 px-3.5 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
+      className="w-full min-h-[42px] rounded-xl bg-black/60 border border-white/15 focus:border-amber-400 px-3 text-xs font-semibold text-white placeholder:text-slate-500 outline-none"
     />
-  </div>
+  </label>
 );
-
-const SlideEditorRow: React.FC<{
-  slide: HeroSlide;
-  index: number;
-  onChange: (patch: Partial<HeroSlide>) => void;
-  onDelete: () => void;
-}> = ({slide, index, onChange, onDelete}) => {
-  const fileRef = useRef<HTMLInputElement | null>(null);
-  return (
-    <div className="rounded-2xl bg-[#050915] border border-slate-800 p-4 flex flex-col sm:flex-row gap-4 items-start">
-      <div className="w-full sm:w-40 aspect-video rounded-xl overflow-hidden bg-[#0a1020] shrink-0">
-        <img
-          src={slide.image || GENERATED_ASSETS.heroMain}
-          alt={slide.title}
-          className="w-full h-full object-cover"
-        />
-      </div>
-      <div className="flex-1 min-w-0 w-full space-y-2.5">
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-          <input
-            type="text"
-            value={slide.title}
-            onChange={(e) => onChange({title: e.target.value})}
-            placeholder={`Slide ${index + 1} title`}
-            className="h-10 rounded-lg bg-[#040711] border border-slate-700 px-3 text-xs font-bold text-white"
-          />
-          <input
-            type="text"
-            value={slide.subtitle}
-            onChange={(e) => onChange({subtitle: e.target.value})}
-            placeholder="Subtitle"
-            className="h-10 rounded-lg bg-[#040711] border border-slate-700 px-3 text-xs text-slate-200"
-          />
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <input
-            ref={fileRef}
-            type="file"
-            accept="image/*"
-            className="hidden"
-            onChange={(e) => {
-              const file = e.target.files?.[0];
-              if (!file) return;
-              void readAndCompressImage(file, 960, 0.74, false).then((url) =>
-                onChange({image: url})
-              );
-              e.target.value = '';
-            }}
-          />
-          <button
-            type="button"
-            onClick={() => fileRef.current?.click()}
-            className="min-h-[34px] px-3 rounded-lg ksl-ghost-btn text-sky-200 text-xs font-semibold flex items-center gap-1 cursor-pointer"
-          >
-            <ImagePlus className="w-3.5 h-3.5" />
-            Change Image
-          </button>
-          <button
-            type="button"
-            onClick={onDelete}
-            className="min-h-[34px] px-3 rounded-lg bg-rose-500/15 text-rose-300 text-xs font-semibold flex items-center gap-1 cursor-pointer"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-            Remove
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-};
-
-const ItemEditorCard: React.FC<{
-  item: AppItem;
-  onUpdate: (patch: Partial<AppItem>) => void;
-  onDuplicate: () => void;
-  onMove: (dir: 'up' | 'down') => void;
-  onDelete: () => void;
-}> = ({item, onUpdate, onDuplicate, onMove, onDelete}) => {
-  const [name, setName] = useState(item.name);
-  const [url, setUrl] = useState(item.url);
-  const [subtitle, setSubtitle] = useState(item.subtitle ?? '');
-  const [category, setCategory] = useState(item.category || 'Apps');
-  const [badgeText, setBadgeText] = useState(item.badgeText || 'VIP');
-  const [viewerMode, setViewerMode] = useState<ViewerMode>(
-    item.viewerMode || (item.useProxy === false ? 'direct' : 'proxy')
-  );
-  const [cardStyle, setCardStyle] = useState<CardStyle>(
-    item.cardStyle || (item.category === 'Apps' ? 'icon' : 'thumbnail')
-  );
-  const [keyUrl, setKeyUrl] = useState(item.keyUrl ?? '');
-  const logoRef = useRef<HTMLInputElement | null>(null);
-  const thumbRef = useRef<HTMLInputElement | null>(null);
-
-  useEffect(() => {
-    setName(item.name);
-    setUrl(item.url);
-    setSubtitle(item.subtitle ?? '');
-    setCategory(item.category || 'Apps');
-    setBadgeText(item.badgeText || 'VIP');
-    setViewerMode(item.viewerMode || (item.useProxy === false ? 'direct' : 'proxy'));
-    setCardStyle(item.cardStyle || (item.category === 'Apps' ? 'icon' : 'thumbnail'));
-    setKeyUrl(item.keyUrl ?? '');
-  }, [item]);
-
-  const isVisible = item.enabled !== false;
-
-  return (
-    <div
-      className={`ksl-panel rounded-2xl p-4 space-y-3 ${
-        !isVisible ? 'opacity-60' : ''
-      }`}
-    >
-      <div className="flex items-center gap-3">
-        <AppLogoMark app={item} size="sm" />
-        <input
-          type="text"
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          className="flex-1 min-w-0 h-10 rounded-lg bg-[#040711] border border-slate-700 px-3 text-sm font-bold text-white focus:outline-none focus:border-amber-400"
-        />
-        <button
-          type="button"
-          onClick={() => onUpdate({enabled: !isVisible})}
-          title={isVisible ? 'Hide item' : 'Show item'}
-          className={`min-w-[38px] min-h-[38px] rounded-lg flex items-center justify-center cursor-pointer ${
-            isVisible
-              ? 'bg-emerald-500/18 text-emerald-300'
-              : 'bg-slate-800 text-slate-400'
-          }`}
-        >
-          {isVisible ? <Eye className="w-4 h-4" /> : <EyeOff className="w-4 h-4" />}
-        </button>
-        <button
-          type="button"
-          onClick={onDelete}
-          aria-label={`Delete ${item.name}`}
-          className="min-w-[38px] min-h-[38px] rounded-lg bg-rose-500/15 hover:bg-rose-500/30 text-rose-300 flex items-center justify-center cursor-pointer"
-        >
-          <Trash2 className="w-4 h-4" />
-        </button>
-      </div>
-
-      <input
-        type="text"
-        value={url}
-        onChange={(e) => setUrl(e.target.value)}
-        placeholder="Hidden target URL"
-        className="w-full h-10 rounded-lg bg-[#040711] border border-slate-700 px-3 text-xs text-sky-200"
-      />
-
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-        <input
-          type="text"
-          value={subtitle}
-          onChange={(e) => setSubtitle(e.target.value)}
-          placeholder="Short description"
-          className="h-9 rounded-lg bg-[#040711] border border-slate-700 px-3 text-xs text-slate-200"
-        />
-        <input
-          type="text"
-          value={badgeText}
-          onChange={(e) => setBadgeText(e.target.value.toUpperCase())}
-          placeholder="Badge (VIP / LIVE / PDF)"
-          className="h-9 rounded-lg bg-[#040711] border border-slate-700 px-3 text-xs text-amber-200"
-        />
-      </div>
-
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-        <select
-          value={category}
-          onChange={(e) => setCategory(e.target.value)}
-          className="h-9 rounded-lg bg-[#040711] border border-slate-700 px-2 text-xs text-white"
-        >
-          {STORE_CATEGORIES.map((c) => (
-            <option key={c} value={c}>
-              {c}
-            </option>
-          ))}
-        </select>
-        <select
-          value={viewerMode}
-          onChange={(e) => setViewerMode(e.target.value as ViewerMode)}
-          className="h-9 rounded-lg bg-[#040711] border border-slate-700 px-2 text-xs text-white"
-        >
-          <option value="proxy">Hidden Proxy</option>
-          <option value="direct">Direct Hidden</option>
-          <option value="video">Video / HLS</option>
-          <option value="pdf">PDF Reader</option>
-        </select>
-        <select
-          value={cardStyle}
-          onChange={(e) => setCardStyle(e.target.value as CardStyle)}
-          className="h-9 rounded-lg bg-[#040711] border border-slate-700 px-2 text-xs text-white"
-        >
-          <option value="icon">Icon Card</option>
-          <option value="thumbnail">Thumbnail Card</option>
-        </select>
-      </div>
-
-      <input
-        type="text"
-        value={keyUrl}
-        onChange={(e) => setKeyUrl(e.target.value)}
-        placeholder="Per-item VIP Key Link override (Optional)"
-        className="w-full h-9 rounded-lg bg-[#040711] border border-amber-500/25 px-3 text-xs text-amber-200 placeholder:text-slate-500"
-      />
-
-      <div className="flex flex-wrap items-center gap-1.5 pt-1">
-        <input
-          ref={logoRef}
-          type="file"
-          accept="image/*"
-          className="hidden"
-          onChange={(e) => {
-            const f = e.target.files?.[0];
-            if (!f) return;
-            void readAndCompressImage(f, 256, 0.78, false).then((logoDataUrl) =>
-              onUpdate({logoDataUrl})
-            );
-            e.target.value = '';
-          }}
-        />
-        <input
-          ref={thumbRef}
-          type="file"
-          accept="image/*"
-          className="hidden"
-          onChange={(e) => {
-            const f = e.target.files?.[0];
-            if (!f) return;
-            void readAndCompressImage(f, 720, 0.72, false).then((thumbnailDataUrl) =>
-              onUpdate({thumbnailDataUrl})
-            );
-            e.target.value = '';
-          }}
-        />
-        <button
-          type="button"
-          onClick={() => logoRef.current?.click()}
-          className="min-h-[34px] px-2.5 rounded-lg ksl-ghost-btn text-amber-200 text-[11px] font-semibold cursor-pointer"
-        >
-          Icon
-        </button>
-        <button
-          type="button"
-          onClick={() => thumbRef.current?.click()}
-          className="min-h-[34px] px-2.5 rounded-lg ksl-ghost-btn text-sky-200 text-[11px] font-semibold cursor-pointer"
-        >
-          Thumb
-        </button>
-        <button
-          type="button"
-          onClick={() => onMove('up')}
-          aria-label="Move up"
-          className="min-w-[34px] min-h-[34px] rounded-lg ksl-ghost-btn text-slate-300 flex items-center justify-center cursor-pointer"
-        >
-          <ArrowUp className="w-3.5 h-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={() => onMove('down')}
-          aria-label="Move down"
-          className="min-w-[34px] min-h-[34px] rounded-lg ksl-ghost-btn text-slate-300 flex items-center justify-center cursor-pointer"
-        >
-          <ArrowDown className="w-3.5 h-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={onDuplicate}
-          aria-label="Duplicate item"
-          className="min-w-[34px] min-h-[34px] rounded-lg ksl-ghost-btn text-slate-300 flex items-center justify-center cursor-pointer"
-        >
-          <Copy className="w-3.5 h-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={() =>
-            onUpdate({
-              name: name.trim(),
-              url: url.trim(),
-              subtitle: subtitle.trim() || undefined,
-              category,
-              badgeText: badgeText.trim() || 'VIP',
-              viewerMode,
-              cardStyle,
-              useProxy: viewerMode === 'proxy' || viewerMode === 'pdf',
-              keyUrl: keyUrl.trim() || undefined,
-              openType: 'webview',
-            })
-          }
-          className="ml-auto min-h-[34px] px-4 rounded-lg nova-open-btn text-white text-xs font-bold cursor-pointer"
-        >
-          Save
-        </button>
-      </div>
-    </div>
-  );
-};

@@ -594,6 +594,79 @@ export function useEduNovaStore() {
     [updateSubmission]
   );
 
+  const bulkApprovePending = useCallback(async () => {
+    const now = new Date().toISOString();
+    const {next} = commitState((prev) => ({
+      ...prev,
+      submissions: prev.submissions.map((item) =>
+        item.status === 'pending' && !item.blocked
+          ? {...item, status: 'approved', reviewedAt: now}
+          : item
+      ),
+    }));
+    const res = await postCloudAction({action: 'replaceAll', state: next});
+    if (res.configured && res.state) applyLocalState(mergeState(res.state), true);
+    if (typeof res.activeMembers === 'number') setCloudActiveMembers(res.activeMembers);
+  }, [applyLocalState, commitState]);
+
+  const bulkUnlockAllDevices = useCallback(async () => {
+    const {next} = commitState((prev) => ({
+      ...prev,
+      submissions: prev.submissions.map((item) => ({
+        ...item,
+        deviceId: '',
+        deviceLabel: 'Unlocked — binds on next login',
+        deviceLocked: true,
+      })),
+    }));
+    const res = await postCloudAction({action: 'replaceAll', state: next});
+    if (res.configured && res.state) applyLocalState(mergeState(res.state), true);
+  }, [applyLocalState, commitState]);
+
+  const bulkUnblockAll = useCallback(async () => {
+    const {next} = commitState((prev) => ({
+      ...prev,
+      submissions: prev.submissions.map((item) => ({
+        ...item,
+        blocked: false,
+      })),
+    }));
+    const res = await postCloudAction({action: 'replaceAll', state: next});
+    if (res.configured && res.state) applyLocalState(mergeState(res.state), true);
+  }, [applyLocalState, commitState]);
+
+  const bulkSetCategoryBadge = useCallback(
+    async (category: string, badgeText: string) => {
+      const {next} = commitState((prev) => ({
+        ...prev,
+        apps: prev.apps.map((a) =>
+          category === 'ALL' || (a.category || 'Apps') === category
+            ? {...a, badgeText}
+            : a
+        ),
+      }));
+      const res = await postCloudAction({action: 'resetApps', apps: next.apps});
+      if (res.configured && res.state) applyLocalState(mergeState(res.state), true);
+    },
+    [applyLocalState, commitState]
+  );
+
+  const bulkSetAppsEnabled = useCallback(
+    async (category: string, enabled: boolean) => {
+      const {next} = commitState((prev) => ({
+        ...prev,
+        apps: prev.apps.map((a) =>
+          category === 'ALL' || (a.category || 'Apps') === category
+            ? {...a, enabled}
+            : a
+        ),
+      }));
+      const res = await postCloudAction({action: 'resetApps', apps: next.apps});
+      if (res.configured && res.state) applyLocalState(mergeState(res.state), true);
+    },
+    [applyLocalState, commitState]
+  );
+
   const deleteSubmission = useCallback(
     (id: string) => {
       commitState((prev) => ({
@@ -791,6 +864,11 @@ export function useEduNovaStore() {
     updateSubmission,
     bindCurrentDevice,
     manualApproveByPhone,
+    bulkApprovePending,
+    bulkUnlockAllDevices,
+    bulkUnblockAll,
+    bulkSetCategoryBadge,
+    bulkSetAppsEnabled,
     resetSubmission,
     selectSubmission,
     updateSubmissionStatus,

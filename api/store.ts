@@ -1,19 +1,28 @@
 /**
- * Vercel Serverless Function for cross-device Khatu Shyam Learning sync
- * and real-time active members presence count.
- * Compatible with BOTH Vercel KV and Upstash Redis REST env vars:
- *   KV_REST_API_URL & KV_REST_API_TOKEN
- *   OR
- *   UPSTASH_REDIS_REST_URL & UPSTASH_REDIS_REST_TOKEN
+ * Vercel Serverless Function for Khatu Shyam Learning.
+ * Hardened security model:
+ *  - Admin mutations REQUIRE a valid server-issued HMAC-SHA256 Bearer token
+ *    (issued via `action: 'adminLogin'` with timing-safe passcode verification).
+ *  - Public GET responses NEVER expose `adminCode`, raw target app URLs,
+ *    server URLs, or other students' screenshots / full phone numbers.
+ *  - Same-origin CORS check (no wildcard `*`).
+ *  - Real-time active members presence via lightweight `heartbeat`.
  */
+import crypto from 'node:crypto';
 
 const STATE_KEY = 'edunova_cloud_state_v1';
 const PRESENCE_KEY = 'ksl_active_presence_v1';
-const ACTIVE_WINDOW_MS = 3 * 60 * 1000; // 3 minutes live window
+const ACTIVE_WINDOW_MS = 3 * 60 * 1000;
+const TOKEN_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+
+// Session signing key: reads process.env.SESSION_SECRET with in-memory random fallback
+const RUNTIME_SIGNING_SECRET =
+  process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 
 interface ReqLike {
   method?: string;
   body?: unknown;
+  headers?: Record<string, string | string[] | undefined>;
 }
 
 interface ResLike {
@@ -27,6 +36,140 @@ interface StoredState {
   settings: Record<string, unknown>;
   apps: Array<Record<string, unknown>>;
   submissions: Array<Record<string, unknown>>;
+}
+
+function headerValue(
+  req: ReqLike,
+  name: string
+): string {
+  const headers = req.headers ?? {};
+  const raw = headers[name.toLowerCase()] ?? headers[name];
+  if (typeof raw === 'string') return raw.trim();
+  if (Array.isArray(raw) && typeof raw[0] === 'string') return raw[0].trim();
+  return '';
+}
+
+function getExpectedOriginHost(req: ReqLike): string {
+  return (
+    headerValue(req, 'x-forwarded-host') || headerValue(req, 'host') || ''
+  )
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+}
+
+function isSameOriginAllowed(req: ReqLike): boolean {
+  const origin = headerValue(req, 'origin');
+  if (!origin) return true; // Direct same-origin GET / server call without Origin header
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    const expected = getExpectedOriginHost(req);
+    return Boolean(expected && originHost === expected);
+  } catch {
+    return false;
+  }
+}
+
+function setSecurityHeaders(req: ReqLike, res: ResLike) {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  const origin = headerValue(req, 'origin');
+  if (origin && isSameOriginAllowed(req)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, Authorization, X-Requested-With'
+  );
+}
+
+function signAdminToken(): string {
+  const exp = Date.now() + TOKEN_TTL_MS;
+  const nonce = crypto.randomBytes(12).toString('hex');
+  const payload = Buffer.from(JSON.stringify({role: 'admin', exp, nonce})).toString(
+    'base64url'
+  );
+  const sig = crypto
+    .createHmac('sha256', RUNTIME_SIGNING_SECRET)
+    .update(payload)
+    .digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyAdminToken(req: ReqLike): boolean {
+  const auth = headerValue(req, 'authorization');
+  if (!auth.toLowerCase().startsWith('bearer ')) return false;
+  const token = auth.slice(7).trim();
+  const dot = token.indexOf('.');
+  if (dot <= 0) return false;
+  const payload = token.slice(0, dot);
+  const sig = token.slice(dot + 1);
+  if (!payload || !sig) return false;
+
+  const expectedSig = crypto
+    .createHmac('sha256', RUNTIME_SIGNING_SECRET)
+    .update(payload)
+    .digest('base64url');
+
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expectedSig);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(payload, 'base64url').toString('utf8')
+    ) as {role?: string; exp?: number};
+    return parsed.role === 'admin' && typeof parsed.exp === 'number' && parsed.exp > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+function timingSafeStringMatch(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  const ha = crypto.createHash('sha256').update(a).digest();
+  const hb = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
+function sanitizeStateForPublic(state: StoredState | null): StoredState | null {
+  if (!state) return null;
+  const {adminCode: _hiddenAdmin, ...safeSettings} = state.settings ?? {};
+  const safeApps = (state.apps ?? []).map((app) => {
+    const servers = Array.isArray(app.servers)
+      ? app.servers.map((srv, idx) => {
+          const s = (srv ?? {}) as Record<string, unknown>;
+          return {
+            id: typeof s.id === 'string' ? s.id : `srv-${idx + 1}`,
+            label: typeof s.label === 'string' ? s.label : `Server ${idx + 1}`,
+            // Secret link stays strictly on the server and is resolved only by /api/view
+            url: '',
+          };
+        })
+      : [{id: 'srv-1', label: 'Server', url: ''}];
+    return {
+      ...app,
+      url: '',
+      servers,
+    };
+  });
+  return {
+    settings: safeSettings,
+    apps: safeApps,
+    // Do not dump other students' screenshots or phone numbers publicly
+    submissions: [],
+  };
+}
+
+function sanitizeSubmissionForOwner(sub: Record<string, unknown>): Record<string, unknown> {
+  const {screenshotDataUrl: _hiddenShot, adminNote: _hiddenNote, ...safe} = sub;
+  return {
+    ...safe,
+    screenshotDataUrl: '',
+  };
 }
 
 function getRedisConfig(): {url: string; token: string} | null {
@@ -122,22 +265,27 @@ async function getActiveMembersCount(
   const approvedCount = Array.isArray(state?.submissions)
     ? state.submissions.filter((s) => s.status === 'approved' && !s.blocked).length
     : 0;
-  // Return unique live presence count merged with approved member count (never inflates artificially)
   return Math.max(Object.keys(map).length, approvedCount);
 }
 
-function setCorsHeaders(res: ResLike) {
-  res.setHeader('Cache-Control', 'no-store');
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+function normalizePhone(raw: unknown): string {
+  return String(raw ?? '').replace(/\D/g, '').slice(-10);
 }
 
 export default async function handler(req: ReqLike, res: ResLike) {
-  setCorsHeaders(res);
+  setSecurityHeaders(req, res);
 
   if (req.method === 'OPTIONS') {
+    if (!isSameOriginAllowed(req)) {
+      res.status(403).json({error: 'Cross-origin request blocked'});
+      return;
+    }
     res.status(200).json({ok: true});
+    return;
+  }
+
+  if (!isSameOriginAllowed(req)) {
+    res.status(403).json({error: 'Cross-origin request blocked'});
     return;
   }
 
@@ -146,6 +294,8 @@ export default async function handler(req: ReqLike, res: ResLike) {
     res.status(200).json({configured: false, state: null, activeMembers: null});
     return;
   }
+
+  const isAdmin = verifyAdminToken(req);
 
   try {
     if (req.method === 'GET') {
@@ -158,7 +308,12 @@ export default async function handler(req: ReqLike, res: ResLike) {
           ? state.submissions.filter((s) => s.status === 'approved' && !s.blocked).length
           : 0;
       }
-      res.status(200).json({configured: true, state, activeMembers});
+      res.status(200).json({
+        configured: true,
+        isAdmin,
+        state: isAdmin ? state : sanitizeStateForPublic(state),
+        activeMembers,
+      });
       return;
     }
 
@@ -167,17 +322,44 @@ export default async function handler(req: ReqLike, res: ResLike) {
         typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
       const body = (rawBody ?? {}) as {
         action?: string;
+        passcode?: string;
+        phone?: string;
         state?: StoredState;
         submission?: Record<string, unknown>;
         id?: string;
         deviceId?: string;
         status?: string;
+        patch?: Record<string, unknown>;
         settings?: Record<string, unknown>;
         app?: Record<string, unknown>;
         apps?: Array<Record<string, unknown>>;
       };
 
-      // Lightweight live presence ping without touching main state
+      // Admin login issuing signed in-memory Bearer token
+      if (body.action === 'adminLogin') {
+        const entered = typeof body.passcode === 'string' ? body.passcode.trim() : '';
+        const existing = await redisGet(config, STATE_KEY);
+        const envPass = (process.env.ADMIN_PASSCODE || '').trim();
+        const storedPass =
+          typeof existing?.settings?.adminCode === 'string'
+            ? existing.settings.adminCode.trim()
+            : '';
+        const expected = envPass || storedPass;
+
+        if (!expected || !timingSafeStringMatch(entered, expected)) {
+          res.status(401).json({configured: true, error: 'Invalid admin passcode'});
+          return;
+        }
+        const token = signAdminToken();
+        res.status(200).json({
+          configured: true,
+          token,
+          state: existing,
+        });
+        return;
+      }
+
+      // Public lightweight live presence ping
       if (body.action === 'heartbeat') {
         const now = Date.now();
         const rawDev = typeof body.deviceId === 'string' ? body.deviceId.trim() : '';
@@ -200,37 +382,145 @@ export default async function handler(req: ReqLike, res: ResLike) {
         return;
       }
 
+      // Public student status lookup (returns ONLY that student's record without screenshot)
+      if (body.action === 'checkStatus') {
+        const digits = normalizePhone(body.phone);
+        if (digits.length !== 10) {
+          res.status(400).json({configured: true, error: 'Invalid mobile number'});
+          return;
+        }
+        const existing = await redisGet(config, STATE_KEY);
+        const matched = (existing?.submissions ?? []).find(
+          (s) => normalizePhone(s.phone) === digits
+        );
+        res.status(200).json({
+          configured: true,
+          submission: matched ? sanitizeSubmissionForOwner(matched) : null,
+        });
+        return;
+      }
+
+      // Public payment submission (always forces status='pending' and blocked=false server-side)
+      if (body.action === 'submitPayment') {
+        const existing: StoredState = (await redisGet(config, STATE_KEY)) ?? {
+          settings: {},
+          apps: [],
+          submissions: [],
+        };
+        const sub = body.submission;
+        if (!sub || typeof sub.id !== 'string') {
+          res.status(400).json({configured: true, error: 'Invalid submission'});
+          return;
+        }
+        const phoneDigits = normalizePhone(sub.phone);
+        const deviceId = typeof sub.deviceId === 'string' ? sub.deviceId.trim() : '';
+        const prior = existing.submissions.find(
+          (s) => normalizePhone(s.phone) === phoneDigits
+        );
+        // Prevent hijacking another device's locked approved account
+        if (
+          prior &&
+          prior.status === 'approved' &&
+          prior.deviceLocked !== false &&
+          existing.settings?.deviceLockEnabled !== false &&
+          prior.deviceId &&
+          prior.deviceId !== deviceId
+        ) {
+          res.status(403).json({
+            configured: true,
+            error: 'This mobile number is already locked to another device.',
+          });
+          return;
+        }
+
+        const safeSub: Record<string, unknown> = {
+          id: sub.id,
+          name: String(sub.name ?? '').slice(0, 80),
+          phone: phoneDigits,
+          telegramUsername: String(sub.telegramUsername ?? '').slice(0, 60),
+          screenshotDataUrl:
+            typeof sub.screenshotDataUrl === 'string' &&
+            sub.screenshotDataUrl.startsWith('data:image/')
+              ? sub.screenshotDataUrl
+              : '',
+          status: isAdmin && typeof sub.status === 'string' ? sub.status : 'pending',
+          submittedAt: new Date().toISOString(),
+          deviceId: deviceId.slice(0, 64),
+          deviceLabel: String(sub.deviceLabel ?? '').slice(0, 80),
+          deviceLocked: true,
+          blocked: false,
+        };
+        const next: StoredState = {
+          ...existing,
+          submissions: [
+            safeSub,
+            ...existing.submissions.filter(
+              (s) => normalizePhone(s.phone) !== phoneDigits && s.id !== sub.id
+            ),
+          ].slice(0, 300),
+        };
+        await redisSet(config, STATE_KEY, next);
+        const activeMembers = await getActiveMembersCount(config, next).catch(() => 0);
+        res.status(200).json({
+          configured: true,
+          state: isAdmin ? next : sanitizeStateForPublic(next),
+          submission: sanitizeSubmissionForOwner(safeSub),
+          activeMembers,
+        });
+        return;
+      }
+
+      // First-time device binding for an approved UNBOUND submission
+      if (body.action === 'bindDevice') {
+        const existing = await redisGet(config, STATE_KEY);
+        if (!existing || !body.id || !body.deviceId) {
+          res.status(400).json({configured: true, error: 'Invalid bind request'});
+          return;
+        }
+        const safeDev = String(body.deviceId).trim().slice(0, 64);
+        const target = existing.submissions.find((s) => s.id === body.id);
+        if (!target || target.status !== 'approved' || target.blocked) {
+          res.status(403).json({configured: true, error: 'Not authorized'});
+          return;
+        }
+        if (target.deviceId && target.deviceId !== safeDev && !isAdmin) {
+          res.status(403).json({configured: true, error: 'Device already locked'});
+          return;
+        }
+        const next: StoredState = {
+          ...existing,
+          submissions: existing.submissions.map((s) =>
+            s.id === body.id
+              ? {...s, deviceId: safeDev, deviceLocked: true}
+              : s
+          ),
+        };
+        await redisSet(config, STATE_KEY, next);
+        res.status(200).json({configured: true, ok: true});
+        return;
+      }
+
+      // All remaining actions REQUIRE verified Admin Bearer token
+      if (!isAdmin) {
+        res.status(401).json({configured: true, error: 'Admin authorization required'});
+        return;
+      }
+
       const existing: StoredState = (await redisGet(config, STATE_KEY)) ?? {
         settings: {},
         apps: [],
         submissions: [],
       };
-
       let next: StoredState = existing;
 
       switch (body.action) {
-        case 'submitPayment': {
-          if (body.submission && typeof body.submission.id === 'string') {
-            const subId = body.submission.id;
-            const filtered = existing.submissions.filter((s) => s.id !== subId);
-            next = {
-              ...existing,
-              submissions: [body.submission, ...filtered].slice(0, 200),
-            };
-          }
-          break;
-        }
         case 'updateSubmissionStatus': {
           if (body.id && body.status) {
             next = {
               ...existing,
               submissions: existing.submissions.map((s) =>
                 s.id === body.id
-                  ? {
-                      ...s,
-                      status: body.status,
-                      reviewedAt: new Date().toISOString(),
-                    }
+                  ? {...s, status: body.status, reviewedAt: new Date().toISOString()}
                   : s
               ),
             };
@@ -238,12 +528,11 @@ export default async function handler(req: ReqLike, res: ResLike) {
           break;
         }
         case 'updateSubmission': {
-          const patch = (body as {patch?: Record<string, unknown>}).patch;
-          if (body.id && patch && typeof patch === 'object') {
+          if (body.id && body.patch && typeof body.patch === 'object') {
             next = {
               ...existing,
               submissions: existing.submissions.map((s) =>
-                s.id === body.id ? {...s, ...patch} : s
+                s.id === body.id ? {...s, ...body.patch} : s
               ),
             };
           }
@@ -284,10 +573,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
             const filteredApps = appId
               ? existing.apps.filter((a) => a.id !== appId)
               : existing.apps;
-            next = {
-              ...existing,
-              apps: [...filteredApps, body.app],
-            };
+            next = {...existing, apps: [...filteredApps, body.app]};
           }
           break;
         }
@@ -308,9 +594,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
         }
         case 'replaceAll': {
           const parsedIncoming = safeParseObject(body.state);
-          if (parsedIncoming) {
-            next = parsedIncoming;
-          }
+          if (parsedIncoming) next = parsedIncoming;
           break;
         }
         default: {

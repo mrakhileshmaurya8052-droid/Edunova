@@ -211,3 +211,11 @@ body {
     opacity: 1;
   }
 }
+
+@media print {
+  html,
+  body {
+    display: none !important;
+    visibility: hidden !important;
+  }
+}

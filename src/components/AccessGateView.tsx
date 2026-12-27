@@ -272,22 +272,11 @@ export const AccessGateView: React.FC<AccessGateViewProps> = ({
           </div>
         </div>
 
-        {/* Quiet Admin Link */}
+        {/* Clean Footer */}
         <footer className="mt-7 text-center">
           <p className="text-[11px] text-slate-500">
             {settings.footerText || `${settings.appName} · Official Portal`}
           </p>
-          <a
-            href="/admin"
-            onClick={(e) => {
-              e.preventDefault();
-              window.history.pushState({}, '', '/admin');
-              window.dispatchEvent(new PopStateEvent('popstate'));
-            }}
-            className="inline-block mt-1.5 text-[11px] font-semibold text-amber-400/65 hover:text-amber-300"
-          >
-            Admin Panel
-          </a>
         </footer>
       </main>
 

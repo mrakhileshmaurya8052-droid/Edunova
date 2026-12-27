@@ -16,7 +16,7 @@ import {normalizePhoneDigits} from '../utils/image';
 interface StatusCheckModalProps {
   currentSubmission: PaymentSubmission | null;
   deviceLockEnabled: boolean;
-  getFreshSubmissions: () => Promise<PaymentSubmission[]>;
+  checkStatusByPhone: (phone: string) => Promise<PaymentSubmission | null>;
   onBindDevice: (id: string) => void;
   onSelectSubmission: (submission: PaymentSubmission) => void;
   onClose: () => void;
@@ -25,7 +25,7 @@ interface StatusCheckModalProps {
 export const StatusCheckModal: React.FC<StatusCheckModalProps> = ({
   currentSubmission,
   deviceLockEnabled,
-  getFreshSubmissions,
+  checkStatusByPhone,
   onBindDevice,
   onSelectSubmission,
   onClose,
@@ -55,12 +55,8 @@ export const StatusCheckModal: React.FC<StatusCheckModalProps> = ({
 
     setChecking(true);
     setResult(null);
-    const list = await getFreshSubmissions();
+    const matched = await checkStatusByPhone(digits);
     setChecking(false);
-
-    const matched = list.find(
-      (s) => normalizePhoneDigits(s.phone) === digits
-    );
 
     if (!matched) {
       setResult({

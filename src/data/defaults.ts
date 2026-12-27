@@ -43,6 +43,8 @@ export const DEFAULT_SETTINGS: EduNovaSettings = {
   gateEnabled: true,
   deviceLockEnabled: true,
   blockSocialLinks: true,
+  securityShieldEnabled: true,
+  watermarkEnabled: true,
   accessCode: 'KSL2026',
   adminCode: 'Shivkumari872@',
   paymentAmount: '199',

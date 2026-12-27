@@ -55,6 +55,11 @@ import {
   ViewerMode,
 } from '../types';
 import {
+  clearAdminBearerToken,
+  postCloudAction,
+  setAdminBearerToken,
+} from '../utils/cloudSync';
+import {
   buildTelegramPrefillUrl,
   formatShortDate,
   normalizePhoneDigits,
@@ -231,14 +236,34 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     window.setTimeout(() => setToast(null), 2600);
   };
 
-  const handleLogin = (e: React.FormEvent) => {
+  const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     const entered = passcode.trim();
-    const expected = (settings.adminCode || 'Shivkumari872@').trim();
     if (!entered) {
       setAuthError('Kripya Admin Passcode enter karein.');
       return;
     }
+
+    // Try server-side verification first (issues signed in-memory Bearer token)
+    const cloudRes = await postCloudAction({
+      action: 'adminLogin',
+      passcode: entered,
+    });
+    if (cloudRes.configured) {
+      if (!cloudRes.token) {
+        setAuthError(cloudRes.error || 'Galat Admin Passcode.');
+        return;
+      }
+      setAdminBearerToken(cloudRes.token);
+      setAuthError('');
+      await onRefresh();
+      setDraft(settings);
+      setAuthenticated(true);
+      return;
+    }
+
+    // Local preview fallback when cloud Redis isn't attached
+    const expected = (settings.adminCode || 'Shivkumari872@').trim();
     if (entered !== expected) {
       setAuthError('Galat Admin Passcode.');
       return;
@@ -246,6 +271,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setAuthError('');
     setDraft(settings);
     setAuthenticated(true);
+  };
+
+  const handleExit = () => {
+    clearAdminBearerToken();
+    onClose();
   };
 
   const handleCopy = async (text: string, label: string) => {
@@ -506,7 +536,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </p>
           </div>
 
-          <form onSubmit={handleLogin} className="space-y-4">
+          <form onSubmit={(e) => void handleLogin(e)} className="space-y-4">
             <div className="relative">
               <input
                 type={showPasscode ? 'text' : 'password'}
@@ -548,7 +578,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleExit}
               className="w-full min-h-[40px] rounded-full bg-white/6 hover:bg-white/10 text-xs font-bold text-slate-300 flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
@@ -615,7 +645,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </button>
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleExit}
               className="min-h-[36px] px-3 rounded-xl bg-amber-500/20 hover:bg-amber-500/32 border border-amber-400/40 text-xs font-extrabold text-amber-200 flex items-center gap-1.5 cursor-pointer"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
@@ -776,6 +806,36 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       onUpdateSettings({showTelegramStrip: next});
                       setDraft((d) => ({...d, showTelegramStrip: next}));
                       showToast(next ? 'Telegram Strip ON.' : 'Telegram Strip OFF.');
+                    },
+                  },
+                  {
+                    title: 'Anti-Screenshot & Clone Shield',
+                    desc:
+                      settings.securityShieldEnabled !== false
+                        ? 'Blackout veil, anti-copy, anti-inspect & anti-print ON'
+                        : 'Shield OFF',
+                    active: settings.securityShieldEnabled !== false,
+                    onClick: () => {
+                      const next = settings.securityShieldEnabled === false;
+                      onUpdateSettings({securityShieldEnabled: next});
+                      setDraft((d) => ({...d, securityShieldEnabled: next}));
+                      showToast(
+                        next ? 'Security Shield ON!' : 'Security Shield OFF.'
+                      );
+                    },
+                  },
+                  {
+                    title: 'Anti-Leak User Watermark',
+                    desc:
+                      settings.watermarkEnabled !== false
+                        ? 'Stamps user phone & Device ID faintly over screen'
+                        : 'Watermark hidden',
+                    active: settings.watermarkEnabled !== false,
+                    onClick: () => {
+                      const next = settings.watermarkEnabled === false;
+                      onUpdateSettings({watermarkEnabled: next});
+                      setDraft((d) => ({...d, watermarkEnabled: next}));
+                      showToast(next ? 'Watermark ON!' : 'Watermark OFF.');
                     },
                   },
                 ].map((c) => (

@@ -2,13 +2,12 @@
  * Vercel Serverless Hidden Proxy Endpoint for Khatu Shyam Learning.
  *
  * Security & link-protection model:
+ *  - Anti-hotlink / anti-scraping check blocks cross-site requests and direct external scraping.
  *  - Looks up target URLs STRICTLY by `appId` (and optional `serverId`) from the
  *    app's own Redis/KV store (never accepts arbitrary `?url=` parameters).
  *  - Blocks SSRF via http/https check and private/loopback/metadata IP filtering.
- *  - Injects `<base href>`, removes upstream framing headers, AND when
- *    `blockSocialLinks` is enabled (default ON), visually dims and intercepts
- *    Telegram / WhatsApp / Discord community links inside proxied apps, notifying
- *    the parent WebViewModal to show the blocked-link toast.
+ *  - Injects `<base href>`, removes upstream framing headers, blocks Telegram/WhatsApp
+ *    community links, AND applies anti-copy / anti-context-menu / anti-print guards.
  */
 import dns from 'node:dns/promises';
 import net from 'node:net';
@@ -23,6 +22,7 @@ const DNS_CACHE_TTL_MS = 5 * 60_000;
 interface CachedLookup {
   urlMap: Map<string, string>;
   blockSocialLinks: boolean;
+  securityShieldEnabled: boolean;
   expiresAt: number;
 }
 
@@ -32,6 +32,7 @@ const dnsCache = new Map<string, {safe: boolean; expiresAt: number}>();
 interface ReqLike {
   method?: string;
   query?: Record<string, string | string[] | undefined>;
+  headers?: Record<string, string | string[] | undefined>;
   url?: string;
 }
 
@@ -56,8 +57,40 @@ interface StoredApp {
 interface StoredState {
   settings?: {
     blockSocialLinks?: boolean;
+    securityShieldEnabled?: boolean;
   };
   apps?: StoredApp[];
+}
+
+function headerValue(req: ReqLike, name: string): string {
+  const headers = req.headers ?? {};
+  const raw = headers[name.toLowerCase()] ?? headers[name];
+  if (typeof raw === 'string') return raw.trim();
+  if (Array.isArray(raw) && typeof raw[0] === 'string') return raw[0].trim();
+  return '';
+}
+
+function isSameOriginViewerRequest(req: ReqLike): boolean {
+  const secFetchSite = headerValue(req, 'sec-fetch-site').toLowerCase();
+  if (secFetchSite === 'cross-site') return false;
+
+  const expectedHost = (
+    headerValue(req, 'x-forwarded-host') || headerValue(req, 'host') || ''
+  )
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+
+  const referer = headerValue(req, 'referer');
+  if (referer && expectedHost) {
+    try {
+      const refHost = new URL(referer).host.toLowerCase();
+      if (refHost !== expectedHost) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 function getRedisConfig(): {url: string; token: string} | null {
@@ -90,7 +123,11 @@ async function lookupTarget(
   appId: string,
   serverId: string,
   bypassCache = false
-): Promise<{url: string | null; blockSocialLinks: boolean}> {
+): Promise<{
+  url: string | null;
+  blockSocialLinks: boolean;
+  securityShieldEnabled: boolean;
+}> {
   const now = Date.now();
   const compositeKey = serverId ? `${appId}::${serverId}` : appId;
 
@@ -98,7 +135,11 @@ async function lookupTarget(
     const cached =
       appsCache.urlMap.get(compositeKey) ?? appsCache.urlMap.get(appId) ?? null;
     if (cached) {
-      return {url: cached, blockSocialLinks: appsCache.blockSocialLinks};
+      return {
+        url: cached,
+        blockSocialLinks: appsCache.blockSocialLinks,
+        securityShieldEnabled: appsCache.securityShieldEnabled,
+      };
     }
   }
 
@@ -110,12 +151,17 @@ async function lookupTarget(
     },
     body: JSON.stringify(['GET', STATE_KEY]),
   });
-  if (!resp.ok) return {url: null, blockSocialLinks: true};
+  if (!resp.ok) {
+    return {url: null, blockSocialLinks: true, securityShieldEnabled: true};
+  }
   const data = (await resp.json()) as {result?: unknown; error?: string};
-  if (data.error || !data.result) return {url: null, blockSocialLinks: true};
+  if (data.error || !data.result) {
+    return {url: null, blockSocialLinks: true, securityShieldEnabled: true};
+  }
   const state = safeParseState(data.result);
   const apps = Array.isArray(state?.apps) ? state.apps : [];
   const blockSocialLinks = state?.settings?.blockSocialLinks !== false;
+  const securityShieldEnabled = state?.settings?.securityShieldEnabled !== false;
 
   const urlMap = new Map<string, string>();
   for (const app of apps) {
@@ -125,17 +171,28 @@ async function lookupTarget(
       }
       if (Array.isArray(app.servers)) {
         for (const srv of app.servers) {
-          if (srv && typeof srv.id === 'string' && typeof srv.url === 'string' && srv.url.trim()) {
+          if (
+            srv &&
+            typeof srv.id === 'string' &&
+            typeof srv.url === 'string' &&
+            srv.url.trim()
+          ) {
             urlMap.set(`${app.id}::${srv.id}`, srv.url.trim());
           }
         }
       }
     }
   }
-  appsCache = {urlMap, blockSocialLinks, expiresAt: now + APPS_CACHE_TTL_MS};
+  appsCache = {
+    urlMap,
+    blockSocialLinks,
+    securityShieldEnabled,
+    expiresAt: now + APPS_CACHE_TTL_MS,
+  };
   return {
     url: urlMap.get(compositeKey) ?? urlMap.get(appId) ?? null,
     blockSocialLinks,
+    securityShieldEnabled,
   };
 }
 
@@ -278,6 +335,34 @@ function escapeHtmlAttr(value: string): string {
     .replace(/>/g, '&gt;');
 }
 
+const ANTI_COPY_SNIPPET = `<style id="ksl-anti-copy-css">
+html, body {
+  -webkit-user-select: none !important;
+  user-select: none !important;
+  -webkit-touch-callout: none !important;
+}
+input, textarea {
+  -webkit-user-select: text !important;
+  user-select: text !important;
+}
+@media print {
+  body { display: none !important; }
+}
+</style>
+<script id="ksl-anti-copy-js">
+(function(){
+  document.addEventListener('contextmenu', function(e){ e.preventDefault(); }, true);
+  document.addEventListener('dragstart', function(e){ e.preventDefault(); }, true);
+  document.addEventListener('copy', function(e){ e.preventDefault(); }, true);
+  document.addEventListener('keydown', function(e){
+    var k = (e.key || '').toLowerCase();
+    if (k === 'printscreen' || k === 'f12') { e.preventDefault(); return false; }
+    if ((e.ctrlKey || e.metaKey) && (k === 'u' || k === 's' || k === 'p')) { e.preventDefault(); return false; }
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && (k === 'i' || k === 'j' || k === 'c')) { e.preventDefault(); return false; }
+  }, true);
+})();
+</script>`;
+
 const SOCIAL_BLOCKER_SNIPPET = `<style id="ksl-social-guard-css">
 a[href*="t.me" i],
 a[href*="telegram." i],
@@ -356,11 +441,13 @@ a[href*="discord.com/invite" i],
 function injectBaseTag(
   html: string,
   finalUrl: URL,
-  blockSocialLinks: boolean
+  blockSocialLinks: boolean,
+  securityShieldEnabled: boolean
 ): string {
   const safeBase = escapeHtmlAttr(finalUrl.toString());
-  const guard = blockSocialLinks ? SOCIAL_BLOCKER_SNIPPET : '';
-  const injection = `<base href="${safeBase}" /><meta name="referrer" content="no-referrer" />${guard}`;
+  const socialGuard = blockSocialLinks ? SOCIAL_BLOCKER_SNIPPET : '';
+  const antiCopy = securityShieldEnabled ? ANTI_COPY_SNIPPET : '';
+  const injection = `<base href="${safeBase}" /><meta name="referrer" content="no-referrer" />${antiCopy}${socialGuard}`;
 
   const cleaned = html.replace(
     /<meta[^>]+http-equiv=["']?content-security-policy["']?[^>]*>/gi,
@@ -441,6 +528,7 @@ function applySecurityHeaders(res: ResLike, cacheControl = 'no-store') {
   res.setHeader('Cache-Control', cacheControl);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'display-capture=()');
   res.setHeader('Content-Security-Policy', "frame-ancestors 'self'");
 }
 
@@ -449,6 +537,16 @@ export default async function handler(req: ReqLike, res: ResLike) {
 
   if (req.method !== 'GET') {
     res.status(405).json({error: 'Method not allowed'});
+    return;
+  }
+
+  if (!isSameOriginViewerRequest(req)) {
+    res.status(403).send(
+      renderProxyNoticeHtml(
+        'Access Blocked',
+        'Direct external access or proxy scraping is strictly prohibited.'
+      )
+    );
     return;
   }
 
@@ -477,12 +575,11 @@ export default async function handler(req: ReqLike, res: ResLike) {
   }
 
   try {
-    const {url: targetUrl, blockSocialLinks} = await lookupTarget(
-      config,
-      appId,
-      serverId,
-      fresh
-    );
+    const {
+      url: targetUrl,
+      blockSocialLinks,
+      securityShieldEnabled,
+    } = await lookupTarget(config, appId, serverId, fresh);
     if (!targetUrl) {
       if (checkOnly) {
         res.status(200).json({available: false, reason: 'app_not_found'});
@@ -510,7 +607,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
         .send(
           renderProxyNoticeHtml(
             'Large Page Detected',
-            'This page is larger than the proxy limit. Switch to Direct mode to open it.'
+            'This page is larger than the proxy limit.'
           )
         );
       return;
@@ -524,7 +621,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
         .send(
           renderProxyNoticeHtml(
             'Large Page Detected',
-            'This page is larger than the proxy limit. Switch to Direct mode to open it.'
+            'This page is larger than the proxy limit.'
           )
         );
       return;
@@ -543,7 +640,12 @@ export default async function handler(req: ReqLike, res: ResLike) {
       } catch {
         rawHtml = new TextDecoder('utf-8').decode(arrayBuf);
       }
-      const rewritten = injectBaseTag(rawHtml, finalUrl, blockSocialLinks);
+      const rewritten = injectBaseTag(
+        rawHtml,
+        finalUrl,
+        blockSocialLinks,
+        securityShieldEnabled
+      );
       applySecurityHeaders(res, 'no-store');
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.status(response.status >= 400 ? response.status : 200).send(rewritten);
@@ -570,8 +672,8 @@ export default async function handler(req: ReqLike, res: ResLike) {
       .status(415)
       .send(
         renderProxyNoticeHtml(
-          'Switch to Direct Mode',
-          'This link format works best directly. Try reloading in Direct Hidden mode.'
+          'Protected Format',
+          'This resource could not be rendered inside protected proxy view.'
         )
       );
   } catch {
@@ -584,8 +686,8 @@ export default async function handler(req: ReqLike, res: ResLike) {
       .status(502)
       .send(
         renderProxyNoticeHtml(
-          'Unable to Open in Proxy Mode',
-          'This website did not respond inside Proxy mode. Tap Reload or switch to Direct mode.'
+          'Protected View Unavailable',
+          'This website did not respond inside protected proxy mode. Tap Reload.'
         )
       );
   }

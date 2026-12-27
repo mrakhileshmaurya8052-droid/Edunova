@@ -8,6 +8,7 @@ import {MaintenanceView} from './components/MaintenanceView';
 import {PaymentView} from './components/PaymentView';
 import {PendingApprovalView} from './components/PendingApprovalView';
 import {ReferModal} from './components/ReferModal';
+import {SecurityShield} from './components/SecurityShield';
 import {ServerPickerModal} from './components/ServerPickerModal';
 import {StatusCheckModal} from './components/StatusCheckModal';
 import {WebViewModal} from './components/WebViewModal';
@@ -60,7 +61,8 @@ export default function App() {
     resetAppsToDefault,
     factoryResetAll,
     refreshFromStorage,
-    getFreshSubmissions,
+    getFreshSubmissions: _unusedFresh,
+    checkStatusByPhone,
     exportBackupJson,
     importBackupJson,
   } = useEduNovaStore();
@@ -214,12 +216,19 @@ export default function App() {
             <StatusCheckModal
               currentSubmission={currentSubmission}
               deviceLockEnabled={settings.deviceLockEnabled}
-              getFreshSubmissions={getFreshSubmissions}
+              checkStatusByPhone={checkStatusByPhone}
               onBindDevice={bindCurrentDevice}
               onSelectSubmission={(sub) => selectSubmission(sub.id)}
               onClose={() => setShowStatusModal(false)}
             />
           )}
+          <SecurityShield
+            enabled={settings.securityShieldEnabled !== false}
+            watermarkEnabled={settings.watermarkEnabled !== false}
+            userName={currentSubmission?.name}
+            userPhone={currentSubmission?.phone}
+            deviceId={device.deviceId}
+          />
           {showDownload && (
             <DownloadModal
               settings={settings}
@@ -232,11 +241,18 @@ export default function App() {
 
     if (!currentSubmission) {
       return (
-        <PaymentView
-          settings={settings}
-          onBack={logoutSession}
-          onSubmit={submitPayment}
-        />
+        <>
+          <PaymentView
+            settings={settings}
+            onBack={logoutSession}
+            onSubmit={submitPayment}
+          />
+          <SecurityShield
+            enabled={settings.securityShieldEnabled !== false}
+            watermarkEnabled={settings.watermarkEnabled !== false}
+            deviceId={device.deviceId}
+          />
+        </>
       );
     }
 
@@ -248,19 +264,28 @@ export default function App() {
 
     if (!accessCheck.allowed) {
       return (
-        <PendingApprovalView
-          settings={settings}
-          submission={currentSubmission}
-          blockReason={
-            accessCheck.reason === 'device-mismatch' ||
-            accessCheck.reason === 'blocked'
-              ? accessCheck.message
-              : null
-          }
-          onRefresh={refreshFromStorage}
-          onResubmit={resetSubmission}
-          onLogout={logoutSession}
-        />
+        <>
+          <PendingApprovalView
+            settings={settings}
+            submission={currentSubmission}
+            blockReason={
+              accessCheck.reason === 'device-mismatch' ||
+              accessCheck.reason === 'blocked'
+                ? accessCheck.message
+                : null
+            }
+            onRefresh={refreshFromStorage}
+            onResubmit={resetSubmission}
+            onLogout={logoutSession}
+          />
+          <SecurityShield
+            enabled={settings.securityShieldEnabled !== false}
+            watermarkEnabled={settings.watermarkEnabled !== false}
+            userName={currentSubmission.name}
+            userPhone={currentSubmission.phone}
+            deviceId={device.deviceId}
+          />
+        </>
       );
     }
   }
@@ -321,6 +346,14 @@ export default function App() {
           onClose={() => setShowDownload(false)}
         />
       )}
+
+      <SecurityShield
+        enabled={settings.securityShieldEnabled !== false}
+        watermarkEnabled={settings.watermarkEnabled !== false}
+        userName={currentSubmission?.name}
+        userPhone={currentSubmission?.phone}
+        deviceId={device.deviceId}
+      />
     </>
   );
 }

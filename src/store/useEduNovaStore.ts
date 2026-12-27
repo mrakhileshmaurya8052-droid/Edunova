@@ -354,6 +354,32 @@ export function useEduNovaStore() {
     return fresh.submissions;
   }, [syncFromCloud]);
 
+  const checkStatusByPhone = useCallback(
+    async (phone: string): Promise<PaymentSubmission | null> => {
+      const digits = normalizePhoneDigits(phone);
+      const res = await postCloudAction({action: 'checkStatus', phone: digits});
+      if (res.configured) {
+        setSyncMode('cloud');
+        if (res.submission) {
+          commitState((prev) => ({
+            ...prev,
+            submissions: [
+              res.submission!,
+              ...prev.submissions.filter(
+                (s) => normalizePhoneDigits(s.phone) !== digits
+              ),
+            ],
+          }));
+          return res.submission;
+        }
+        return null;
+      }
+      const list = loadState().submissions;
+      return list.find((s) => normalizePhoneDigits(s.phone) === digits) ?? null;
+    },
+    [commitState]
+  );
+
   const unlockAccess = useCallback(() => {
     commitSession((prev) => ({...prev, accessUnlocked: true}));
   }, [commitSession]);
@@ -476,13 +502,26 @@ export function useEduNovaStore() {
   const bindCurrentDevice = useCallback(
     (id: string) => {
       const device = getDeviceProfile();
-      updateSubmission(id, {
+      commitState((prev) => ({
+        ...prev,
+        submissions: prev.submissions.map((item) =>
+          item.id === id
+            ? {
+                ...item,
+                deviceId: device.deviceId,
+                deviceLabel: device.summary,
+                deviceLocked: true,
+              }
+            : item
+        ),
+      }));
+      void postCloudAction({
+        action: 'bindDevice',
+        id,
         deviceId: device.deviceId,
-        deviceLabel: device.summary,
-        deviceLocked: true,
       });
     },
-    [updateSubmission]
+    [commitState]
   );
 
   const manualApproveByPhone = useCallback(
@@ -884,6 +923,7 @@ export function useEduNovaStore() {
     factoryResetAll,
     refreshFromStorage,
     getFreshSubmissions,
+    checkStatusByPhone,
     exportBackupJson,
     importBackupJson,
   };

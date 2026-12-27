@@ -1,14 +1,35 @@
 import {AppItem, ApprovalStatus, EduNovaSettings, EduNovaState, PaymentSubmission} from '../types';
 
+// Held strictly in JS memory (never written to localStorage / sessionStorage)
+let adminBearerToken = '';
+
+export function setAdminBearerToken(token: string) {
+  adminBearerToken = token.trim();
+}
+
+export function clearAdminBearerToken() {
+  adminBearerToken = '';
+}
+
+export function hasAdminBearerToken(): boolean {
+  return Boolean(adminBearerToken);
+}
+
 export interface CloudResponse {
   configured: boolean;
+  isAdmin?: boolean;
+  token?: string;
   state: Partial<EduNovaState> | null;
+  submission?: PaymentSubmission | null;
   activeMembers?: number | null;
   error?: string;
 }
 
 export type CloudAction =
+  | {action: 'adminLogin'; passcode: string}
   | {action: 'heartbeat'; deviceId: string}
+  | {action: 'checkStatus'; phone: string}
+  | {action: 'bindDevice'; id: string; deviceId: string}
   | {action: 'submitPayment'; submission: PaymentSubmission}
   | {action: 'updateSubmissionStatus'; id: string; status: ApprovalStatus}
   | {action: 'updateSubmission'; id: string; patch: Partial<PaymentSubmission>}
@@ -20,11 +41,21 @@ export type CloudAction =
   | {action: 'resetApps'; apps: AppItem[]}
   | {action: 'replaceAll'; state: EduNovaState};
 
+function buildHeaders(includeJson = false): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (includeJson) headers['Content-Type'] = 'application/json';
+  if (adminBearerToken) {
+    headers.Authorization = `Bearer ${adminBearerToken}`;
+  }
+  return headers;
+}
+
 export async function fetchCloudState(): Promise<CloudResponse> {
   try {
     const resp = await fetch('/api/store', {
       method: 'GET',
       cache: 'no-store',
+      headers: buildHeaders(false),
     });
     const contentType = resp.headers.get('content-type') || '';
     if (!resp.ok || !contentType.includes('application/json')) {
@@ -40,14 +71,18 @@ export async function postCloudAction(payload: CloudAction): Promise<CloudRespon
   try {
     const resp = await fetch('/api/store', {
       method: 'POST',
-      headers: {'Content-Type': 'application/json'},
+      headers: buildHeaders(true),
       body: JSON.stringify(payload),
     });
     const contentType = resp.headers.get('content-type') || '';
-    if (!resp.ok || !contentType.includes('application/json')) {
+    if (!contentType.includes('application/json')) {
       return {configured: false, state: null};
     }
-    return (await resp.json()) as CloudResponse;
+    const data = (await resp.json()) as CloudResponse;
+    if (resp.status === 401 && data.configured) {
+      return {...data, error: data.error || 'Admin login required'};
+    }
+    return data;
   } catch {
     return {configured: false, state: null};
   }

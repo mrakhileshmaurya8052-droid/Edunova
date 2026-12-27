@@ -99,6 +99,8 @@ export interface EduNovaSettings {
   gateEnabled: boolean;
   deviceLockEnabled: boolean;
   blockSocialLinks?: boolean;
+  securityShieldEnabled?: boolean;
+  watermarkEnabled?: boolean;
   accessCode: string;
   adminCode: string;
   paymentAmount: string;

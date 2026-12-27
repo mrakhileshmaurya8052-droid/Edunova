@@ -75,8 +75,8 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
   // Strict sandbox WITHOUT allow-popups or allow-top-navigation so embedded
   // Telegram / WhatsApp / community links can NEVER escape or open external tabs.
   const iframeSandbox = useProxy
-    ? 'allow-scripts allow-forms allow-presentation allow-downloads'
-    : 'allow-scripts allow-same-origin allow-forms allow-presentation allow-storage-access-by-user-activation allow-downloads';
+    ? 'allow-scripts allow-forms allow-presentation allow-downloads allow-modals'
+    : 'allow-scripts allow-same-origin allow-forms allow-presentation allow-storage-access-by-user-activation allow-downloads allow-modals';
 
   useEffect(() => {
     setLoading(true);

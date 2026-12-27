@@ -1,23 +1,38 @@
 /**
- * Vercel Serverless Hidden Proxy Endpoint for Khatu Shyam Learning.
+ * Vercel Serverless Hidden Proxy & Universal Media/SPA Viewer for Khatu Shyam Learning.
  *
- * Security & link-protection model:
- *  - Anti-hotlink / anti-scraping check blocks cross-site requests and direct external scraping.
- *  - Looks up target URLs STRICTLY by `appId` (and optional `serverId`) from the
- *    app's own Redis/KV store (never accepts arbitrary `?url=` parameters).
- *  - Blocks SSRF via http/https check and private/loopback/metadata IP filtering.
- *  - Injects `<base href>`, removes upstream framing headers, blocks Telegram/WhatsApp
- *    community links, AND applies anti-copy / anti-context-menu / anti-print guards.
+ * Capabilities:
+ *  - Resolves target URLs STRICTLY by `appId` (and optional `serverId`) from Redis/KV
+ *    (zero arbitrary `?url=` open proxy, zero SSRF to private/metadata IPs).
+ *  - Handles ALL link types in cloud mode even when raw URLs are stripped from GET /api/store:
+ *      * Modern SPAs (React/Vite/Next/Firebase, e.g. X-Frame-Options: SAMEORIGIN sites)
+ *        with in-memory Storage/Cookie/History/IndexedDB shims, root-relative fetch/XHR
+ *        rewriting, same-origin ES module `&js=` virtual location rewriting, and internal
+ *        `&p=` link routing.
+ *      * YouTube, Vimeo, Dailymotion, Google Drive, Google Docs/Sheets/Slides/Forms,
+ *        Loom, Streamable, Spotify, Canva, direct MP4/WebM/MOV, HLS `.m3u8` (HLS.js),
+ *        audio, images, and PDFs.
+ *  - Anti-hotlink protection on top-level requests + HMAC viewer token (`vt`) bound to
+ *    `(appId, serverId, targetOrigin)` so opaque sandboxed iframes load JS chunks &
+ *    internal routes without exposing raw links or permitting external scraping.
  */
+import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import net from 'node:net';
 
 const STATE_KEY = 'edunova_cloud_state_v1';
 const MAX_REDIRECTS = 3;
 const MAX_BYTES = 4 * 1024 * 1024;
-const FETCH_TIMEOUT_MS = 8000;
+const MAX_PDF_BYTES = 12 * 1024 * 1024;
+const FETCH_TIMEOUT_MS = 9000;
 const APPS_CACHE_TTL_MS = 10_000;
 const DNS_CACHE_TTL_MS = 5 * 60_000;
+const VIEWER_TOKEN_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+
+const HEAVY_VENDOR_RE =
+  /(vendor-firebase|firebase|firestore|vendor-motion|framer-motion|vendor-icons|lucide|chart\.js|echarts|hls(\.min)?\.js|pdf\.worker|monaco|ckeditor|tinymce)/i;
+const STATIC_ASSET_EXT_RE =
+  /\.(css|json|svg|png|jpe?g|webp|gif|avif|ico|woff2?|ttf|otf|eot|mp4|webm|m3u8|mp3|wav|m4a|pdf|zip)(\?|$|#)/i;
 
 interface CachedLookup {
   urlMap: Map<string, string>;
@@ -28,6 +43,7 @@ interface CachedLookup {
 
 let appsCache: CachedLookup | null = null;
 const dnsCache = new Map<string, {safe: boolean; expiresAt: number}>();
+const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
 
 interface ReqLike {
   method?: string;
@@ -91,6 +107,73 @@ function isSameOriginViewerRequest(req: ReqLike): boolean {
     }
   }
   return true;
+}
+
+function getViewerTokenSecret(): string {
+  const base =
+    process.env.SESSION_SECRET ||
+    process.env.KV_REST_API_TOKEN ||
+    process.env.UPSTASH_REDIS_REST_TOKEN ||
+    EPHEMERAL_FALLBACK_SECRET;
+  return crypto.createHash('sha256').update(`ksl-viewer-v1:${base}`).digest('hex');
+}
+
+function createViewerToken(
+  appId: string,
+  serverId: string,
+  targetOrigin: string
+): string {
+  const payload = Buffer.from(
+    JSON.stringify({
+      a: appId,
+      s: serverId,
+      o: targetOrigin,
+      e: Date.now() + VIEWER_TOKEN_TTL_MS,
+    })
+  ).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getViewerTokenSecret())
+    .update(payload)
+    .digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyViewerToken(
+  token: string,
+  appId: string,
+  serverId: string,
+  targetOrigin: string
+): boolean {
+  if (!token) return false;
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+  const [payload, sig] = parts;
+  if (!payload || !sig) return false;
+
+  const expected = crypto
+    .createHmac('sha256', getViewerTokenSecret())
+    .update(payload)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expected);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return false;
+  }
+
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(payload, 'base64url').toString('utf8')
+    ) as {a?: string; s?: string; o?: string; e?: number};
+    return (
+      parsed.a === appId &&
+      (parsed.s ?? '') === serverId &&
+      parsed.o === targetOrigin &&
+      typeof parsed.e === 'number' &&
+      parsed.e > Date.now()
+    );
+  } catch {
+    return false;
+  }
 }
 
 function getRedisConfig(): {url: string; token: string} | null {
@@ -261,7 +344,12 @@ async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
   const parsed = new URL(normalized);
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
 
-  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local')
+  ) {
     throw new Error('Blocked local host');
   }
 
@@ -286,7 +374,10 @@ async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
   return parsed;
 }
 
-async function fetchWithSafeRedirects(initialUrl: string): Promise<{
+async function fetchWithSafeRedirects(
+  initialUrl: string,
+  acceptHeader = 'text/html,application/xhtml+xml,application/pdf,text/plain;q=0.9,*/*;q=0.8'
+): Promise<{
   response: Response;
   finalUrl: URL;
 }> {
@@ -305,8 +396,7 @@ async function fetchWithSafeRedirects(initialUrl: string): Promise<{
         headers: {
           'User-Agent':
             'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
-          Accept:
-            'text/html,application/xhtml+xml,application/pdf,text/plain;q=0.9,*/*;q=0.8',
+          Accept: acceptHeader,
           'Accept-Language': 'en-IN,en;q=0.9',
         },
       });
@@ -335,13 +425,508 @@ function escapeHtmlAttr(value: string): string {
     .replace(/>/g, '&gt;');
 }
 
+function escapeScriptJson(value: unknown): string {
+  return JSON.stringify(value).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
+}
+
+/* ==================== Smart Media / Embed Resolution ==================== */
+
+interface ServerMediaMatch {
+  kind: 'embed' | 'video' | 'hls' | 'audio' | 'image' | 'pdf' | 'telegram';
+  src: string;
+}
+
+function parseStartSeconds(raw: string | null): number {
+  if (!raw) return 0;
+  if (/^\d+$/.test(raw)) return Number(raw);
+  const match = raw.match(/(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?/i);
+  if (!match) return 0;
+  return (
+    Number(match[1] || 0) * 3600 +
+    Number(match[2] || 0) * 60 +
+    Number(match[3] || 0)
+  );
+}
+
+function resolveDirectMedia(rawUrl: string): ServerMediaMatch | null {
+  const normalized = normalizeHttpUrl(rawUrl);
+  if (!normalized) return null;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(normalized);
+  } catch {
+    return null;
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/^(www\.|m\.|music\.)/, '');
+
+  if (
+    host === 't.me' ||
+    host === 'telegram.me' ||
+    host === 'telegram.dog'
+  ) {
+    return {kind: 'telegram', src: parsed.toString()};
+  }
+
+  if (host === 'dropbox.com') {
+    const copy = new URL(parsed.toString());
+    copy.searchParams.delete('dl');
+    copy.searchParams.set('raw', '1');
+    parsed = copy;
+  }
+
+  const urlStr = parsed.toString();
+
+  if (/\.m3u8(?:$|[?#])/i.test(urlStr)) {
+    return {kind: 'hls', src: urlStr};
+  }
+  if (/\.(mp4|webm|ogg|ogv|mov|m4v|mkv)(?:$|[?#])/i.test(urlStr)) {
+    return {kind: 'video', src: urlStr};
+  }
+  if (/\.(mp3|wav|m4a|aac|flac)(?:$|[?#])/i.test(urlStr)) {
+    return {kind: 'audio', src: urlStr};
+  }
+  if (/\.(png|jpe?g|webp|gif|avif|bmp)(?:$|[?#])/i.test(urlStr)) {
+    return {kind: 'image', src: urlStr};
+  }
+  if (/\.pdf(?:$|[?#])/i.test(urlStr)) {
+    return {kind: 'pdf', src: urlStr};
+  }
+  if (/\.(doc|docx|ppt|pptx|xls|xlsx)(?:$|[?#])/i.test(urlStr)) {
+    return {
+      kind: 'embed',
+      src: `https://view.officeapps.live.com/op/embed.aspx?src=${encodeURIComponent(
+        urlStr
+      )}`,
+    };
+  }
+
+  // YouTube
+  const listId = parsed.searchParams.get('list');
+  const startSec = parseStartSeconds(
+    parsed.searchParams.get('t') || parsed.searchParams.get('start')
+  );
+  const startParam = startSec > 0 ? `&start=${startSec}` : '';
+
+  if (host === 'youtu.be') {
+    const id = parsed.pathname.split('/').filter(Boolean)[0];
+    if (id && id.length >= 6) {
+      return {
+        kind: 'embed',
+        src: `https://www.youtube-nocookie.com/embed/${encodeURIComponent(
+          id
+        )}?rel=0&modestbranding=1&autoplay=1&playsinline=1${startParam}`,
+      };
+    }
+  }
+  if (host === 'youtube.com' || host === 'youtube-nocookie.com') {
+    if (parsed.pathname === '/playlist' && listId) {
+      return {
+        kind: 'embed',
+        src: `https://www.youtube-nocookie.com/embed/videoseries?list=${encodeURIComponent(
+          listId
+        )}&rel=0&modestbranding=1&autoplay=1&playsinline=1`,
+      };
+    }
+    if (parsed.pathname === '/watch') {
+      const v = parsed.searchParams.get('v');
+      if (v && v.length >= 6) {
+        const listParam = listId ? `&list=${encodeURIComponent(listId)}` : '';
+        return {
+          kind: 'embed',
+          src: `https://www.youtube-nocookie.com/embed/${encodeURIComponent(
+            v
+          )}?rel=0&modestbranding=1&autoplay=1&playsinline=1${listParam}${startParam}`,
+        };
+      }
+    }
+    const parts = parsed.pathname.split('/').filter(Boolean);
+    if (
+      parts.length >= 2 &&
+      ['embed', 'shorts', 'live', 'v'].includes(parts[0])
+    ) {
+      return {
+        kind: 'embed',
+        src: `https://www.youtube-nocookie.com/embed/${encodeURIComponent(
+          parts[1]
+        )}?rel=0&modestbranding=1&autoplay=1&playsinline=1${startParam}`,
+      };
+    }
+    if (parsed.pathname === '/' || parsed.pathname === '') {
+      return {
+        kind: 'embed',
+        src: 'https://www.youtube-nocookie.com',
+      };
+    }
+  }
+
+  // Google Drive
+  if (host.endsWith('drive.google.com')) {
+    const fileMatch = parsed.pathname.match(/\/file\/d\/([^/]+)/);
+    if (fileMatch?.[1]) {
+      return {
+        kind: 'embed',
+        src: `https://drive.google.com/file/d/${encodeURIComponent(
+          fileMatch[1]
+        )}/preview`,
+      };
+    }
+    const folderMatch = parsed.pathname.match(
+      /\/drive\/(?:u\/\d+\/)?folders\/([^/]+)/
+    );
+    if (folderMatch?.[1]) {
+      return {
+        kind: 'embed',
+        src: `https://drive.google.com/embeddedfolderview?id=${encodeURIComponent(
+          folderMatch[1]
+        )}#list`,
+      };
+    }
+    const idParam = parsed.searchParams.get('id');
+    if (idParam) {
+      return {
+        kind: 'embed',
+        src: `https://drive.google.com/file/d/${encodeURIComponent(
+          idParam
+        )}/preview`,
+      };
+    }
+  }
+
+  // Google Docs / Sheets / Slides / Forms
+  if (host === 'docs.google.com') {
+    const docMatch = parsed.pathname.match(
+      /\/(document|spreadsheets|presentation)\/d\/([^/]+)/
+    );
+    if (docMatch?.[1] && docMatch?.[2]) {
+      const kind = docMatch[1];
+      const id = encodeURIComponent(docMatch[2]);
+      return {
+        kind: 'embed',
+        src:
+          kind === 'presentation'
+            ? `https://docs.google.com/presentation/d/${id}/embed?start=false&loop=false&delayms=5000`
+            : `https://docs.google.com/${kind}/d/${id}/preview`,
+      };
+    }
+    if (/\/forms\/d\//.test(parsed.pathname)) {
+      const copy = new URL(parsed.toString());
+      copy.searchParams.set('embedded', 'true');
+      return {kind: 'embed', src: copy.toString()};
+    }
+  }
+
+  // Vimeo
+  if (host === 'vimeo.com' || host === 'player.vimeo.com') {
+    const last = parsed.pathname.split('/').filter(Boolean).pop();
+    if (last && /^\d+$/.test(last)) {
+      return {
+        kind: 'embed',
+        src: `https://player.vimeo.com/video/${encodeURIComponent(
+          last
+        )}?title=0&byline=0&portrait=0&autoplay=1`,
+      };
+    }
+  }
+
+  // Dailymotion
+  if (host === 'dai.ly' || host === 'dailymotion.com') {
+    const id =
+      host === 'dai.ly'
+        ? parsed.pathname.split('/').filter(Boolean)[0]
+        : parsed.pathname.match(/\/(?:embed\/)?video\/([^_/]+)/)?.[1];
+    if (id) {
+      return {
+        kind: 'embed',
+        src: `https://www.dailymotion.com/embed/video/${encodeURIComponent(
+          id
+        )}?autoplay=1`,
+      };
+    }
+  }
+
+  // Loom
+  if (host === 'loom.com') {
+    const id = parsed.pathname.match(/\/(?:share|embed)\/([a-zA-Z0-9]+)/)?.[1];
+    if (id) {
+      return {
+        kind: 'embed',
+        src: `https://www.loom.com/embed/${encodeURIComponent(id)}`,
+      };
+    }
+  }
+
+  // Streamable
+  if (host === 'streamable.com') {
+    const id = parsed.pathname.split('/').filter(Boolean).pop();
+    if (id) {
+      return {
+        kind: 'embed',
+        src: `https://streamable.com/e/${encodeURIComponent(id)}?autoplay=1`,
+      };
+    }
+  }
+
+  // Spotify
+  if (host === 'open.spotify.com') {
+    const m = parsed.pathname.match(
+      /\/(track|album|playlist|episode|show)\/([a-zA-Z0-9]+)/i
+    );
+    if (m?.[1] && m?.[2]) {
+      return {
+        kind: 'embed',
+        src: `https://open.spotify.com/embed/${m[1].toLowerCase()}/${encodeURIComponent(
+          m[2]
+        )}`,
+      };
+    }
+  }
+
+  // Canva
+  if (host === 'canva.com' && parsed.pathname.includes('/design/')) {
+    const copy = new URL(parsed.toString());
+    copy.searchParams.set('embed', '');
+    return {kind: 'embed', src: copy.toString()};
+  }
+
+  return null;
+}
+
+function renderMediaPlayerHtml(media: ServerMediaMatch): string {
+  const safeSrc = escapeHtmlAttr(media.src);
+  if (media.kind === 'telegram') {
+    return `<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#090806;color:#f8fafc;font-family:system-ui,-apple-system,sans-serif;padding:24px;text-align:center}.card{max-width:360px;width:100%;background:#14120e;border:1px solid rgba(251,191,36,.35);border-radius:24px;padding:28px 22px}h1{font-size:18px;margin:0 0 8px;color:#fde68a}p{font-size:13px;color:#cbd5e1;line-height:1.5;margin:0 0 20px}a{display:inline-flex;align-items:center;justify-content:center;min-height:46px;padding:0 24px;border-radius:999px;background:linear-gradient(90deg,#f59e0b,#ea580c);color:#090806;font-weight:800;font-size:13px;text-decoration:none}</style>
+</head><body><div class="card"><h1>Official Telegram Channel</h1><p>Tap below to open this verified Telegram channel directly.</p><a href="${safeSrc}" target="_blank" rel="noopener noreferrer">Open in Telegram</a></div></body></html>`;
+  }
+  if (media.kind === 'image') {
+    return `<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<style>html,body{margin:0;height:100%;background:#090806;display:flex;align-items:center;justify-content:center}img{max-width:100%;max-height:100%;object-fit:contain}</style>
+</head><body><img src="${safeSrc}" alt="" referrerpolicy="no-referrer"/></body></html>`;
+  }
+  if (media.kind === 'audio') {
+    return `<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<style>html,body{margin:0;height:100%;background:#090806;display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box}audio{width:100%;max-width:440px}</style>
+</head><body><audio src="${safeSrc}" controls autoplay controlslist="nodownload"></audio></body></html>`;
+  }
+  if (media.kind === 'video') {
+    return `<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<style>html,body{margin:0;height:100%;background:#000}video{width:100%;height:100%;object-fit:contain}</style>
+</head><body><video src="${safeSrc}" controls autoplay playsinline controlslist="nodownload"></video></body></html>`;
+  }
+  if (media.kind === 'hls') {
+    return `<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<style>html,body{margin:0;height:100%;background:#000}video{width:100%;height:100%;object-fit:contain}</style>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js"></script>
+</head><body><video id="v" controls autoplay playsinline controlslist="nodownload"></video>
+<script>(function(){var v=document.getElementById('v'),s=${escapeScriptJson(media.src)};if(v.canPlayType('application/vnd.apple.mpegurl')){v.src=s;}else if(window.Hls&&Hls.isSupported()){var h=new Hls({enableWorker:true,lowLatencyMode:true});h.loadSource(s);h.attachMedia(v);h.on(Hls.Events.MANIFEST_PARSED,function(){v.play().catch(function(){});});}else{v.src=s;}})();</script>
+</body></html>`;
+  }
+  if (media.kind === 'pdf') {
+    const gview = escapeHtmlAttr(
+      `https://docs.google.com/gview?embedded=true&url=${encodeURIComponent(
+        media.src
+      )}`
+    );
+    return `<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<style>html,body,iframe{margin:0;width:100%;height:100%;border:0;background:#fff}</style>
+</head><body><iframe src="${gview}" allow="fullscreen" referrerpolicy="no-referrer"></iframe></body></html>`;
+  }
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<style>html,body,iframe{margin:0;width:100%;height:100%;border:0;background:#090806}</style>
+</head><body><iframe src="${safeSrc}" allow="autoplay; fullscreen; picture-in-picture; encrypted-media; clipboard-write" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe></body></html>`;
+}
+
+/* ==================== SPA Compatibility & Security Runtime ==================== */
+
+function buildSpaRuntimeSnippet(
+  finalUrl: URL,
+  appId: string,
+  serverId: string,
+  viewerToken: string
+): string {
+  const locData = {
+    href: finalUrl.toString(),
+    origin: finalUrl.origin,
+    protocol: finalUrl.protocol,
+    host: finalUrl.host,
+    hostname: finalUrl.hostname,
+    port: finalUrl.port,
+    pathname: finalUrl.pathname || '/',
+    search: finalUrl.search || '',
+    hash: finalUrl.hash || '',
+  };
+  const pageProxyBase = `/api/view?id=${encodeURIComponent(appId)}${
+    serverId ? `&server=${encodeURIComponent(serverId)}` : ''
+  }&vt=${encodeURIComponent(viewerToken)}&p=`;
+
+  return String.raw`<script id="ksl-spa-runtime">
+(function(){
+  var LOC = ${escapeScriptJson(locData)};
+  var ORIGIN = LOC.origin;
+  var PAGE_PROXY = ${escapeScriptJson(pageProxyBase)};
+  var BLOCK_SOCIAL = /(^|\/\/|\.|\/)(t\.me|telegram\.me|telegram\.dog|telegram\.org|wa\.me|whatsapp\.com|chat\.whatsapp\.com|api\.whatsapp\.com|discord\.gg|discord\.com\/invite)(\/|$|\?|#)|^(tg|whatsapp):/i;
+  window.__KSL_LOC__ = LOC;
+
+  // 1. In-memory Storage fallback for opaque sandboxed iframes (prevents SecurityError)
+  function makeMemoryStorage(){
+    var store = Object.create(null);
+    return {
+      get length(){ return Object.keys(store).length; },
+      key: function(i){ return Object.keys(store)[i] || null; },
+      getItem: function(k){ k = String(k); return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null; },
+      setItem: function(k, v){ store[String(k)] = String(v); },
+      removeItem: function(k){ delete store[String(k)]; },
+      clear: function(){ store = Object.create(null); }
+    };
+  }
+  function ensureStorage(name){
+    try {
+      var s = window[name];
+      var tk = '__ksl_t__';
+      s.setItem(tk, '1');
+      s.removeItem(tk);
+    } catch(e) {
+      try {
+        var mem = makeMemoryStorage();
+        Object.defineProperty(window, name, { configurable: true, get: function(){ return mem; } });
+      } catch(e2){}
+    }
+  }
+  ensureStorage('localStorage');
+  ensureStorage('sessionStorage');
+
+  // 2. Safe document.cookie fallback
+  try { void document.cookie; } catch(e) {
+    try {
+      var cookies = Object.create(null);
+      Object.defineProperty(document, 'cookie', {
+        configurable: true,
+        get: function(){
+          return Object.keys(cookies).map(function(k){ return k + '=' + cookies[k]; }).join('; ');
+        },
+        set: function(val){
+          var first = String(val || '').split(';')[0];
+          var idx = first.indexOf('=');
+          if (idx > 0) cookies[first.slice(0, idx).trim()] = first.slice(idx + 1).trim();
+        }
+      });
+    } catch(e2){}
+  }
+
+  // 3. Safe indexedDB guard so Firebase/libraries fall back to memory instead of crashing
+  try {
+    var testIdb = window.indexedDB;
+    if (testIdb && typeof testIdb.open === 'function') {
+      var origOpen = testIdb.open.bind(testIdb);
+      try {
+        testIdb.open = function(){
+          try { return origOpen.apply(testIdb, arguments); }
+          catch(err) {
+            var fake = { error: err, result: null, readyState: 'done', onerror: null, onsuccess: null, onupgradeneeded: null, addEventListener: function(){}, removeEventListener: function(){} };
+            setTimeout(function(){ if (typeof fake.onerror === 'function') try { fake.onerror({ target: fake }); } catch(e){} }, 0);
+            return fake;
+          }
+        };
+      } catch(e){}
+    }
+  } catch(e){}
+
+  // 4. Safe history.pushState / replaceState updating virtual LOC
+  function updateLoc(url){
+    if (url === undefined || url === null || url === '') return;
+    try {
+      var u = new URL(String(url), LOC.href);
+      LOC.href = u.toString();
+      LOC.origin = u.origin;
+      LOC.protocol = u.protocol;
+      LOC.host = u.host;
+      LOC.hostname = u.hostname;
+      LOC.port = u.port;
+      LOC.pathname = u.pathname || '/';
+      LOC.search = u.search || '';
+      LOC.hash = u.hash || '';
+    } catch(e){}
+  }
+  try {
+    var origPush = history.pushState;
+    var origReplace = history.replaceState;
+    history.pushState = function(state, title, url){
+      updateLoc(url);
+      try { return origPush.call(history, state, title, url); } catch(e) { return undefined; }
+    };
+    history.replaceState = function(state, title, url){
+      updateLoc(url);
+      try { return origReplace.call(history, state, title, url); } catch(e) { return undefined; }
+    };
+  } catch(e){}
+
+  // 5. Resolve root-relative fetch() / XHR calls against the target origin
+  function resolveTargetUrl(u){
+    if (typeof u !== 'string') return u;
+    if (/^\/api\/view(\?|$)/.test(u)) return u;
+    if (u.charAt(0) === '/' && u.charAt(1) !== '/') {
+      return ORIGIN + u;
+    }
+    return u;
+  }
+  try {
+    var origFetch = window.fetch;
+    if (typeof origFetch === 'function') {
+      window.fetch = function(input, init){
+        if (typeof input === 'string') {
+          input = resolveTargetUrl(input);
+        } else if (input instanceof URL) {
+          if (input.origin === window.location.origin && input.pathname.indexOf('/api/view') !== 0) {
+            input = ORIGIN + input.pathname + input.search + input.hash;
+          }
+        }
+        return origFetch.call(this, input, init);
+      };
+    }
+  } catch(e){}
+  try {
+    var origXhrOpen = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function(method, url){
+      if (typeof url === 'string') arguments[1] = resolveTargetUrl(url);
+      return origXhrOpen.apply(this, arguments);
+    };
+  } catch(e){}
+
+  // 6. Keep internal same-origin <a> navigations inside /api/view (avoids X-Frame-Options)
+  document.addEventListener('click', function(ev){
+    if (ev.defaultPrevented) return;
+    var el = ev.target;
+    while (el && el !== document) {
+      if (el.tagName === 'A') {
+        var href = el.getAttribute('href') || '';
+        if (!href || href.charAt(0) === '#' || /^(javascript|mailto|tel):/i.test(href)) return;
+        if (el.getAttribute('data-ksl-blocked') === '1' || BLOCK_SOCIAL.test(href)) return;
+        try {
+          var target = new URL(href, LOC.href);
+          if (target.origin === ORIGIN && !/\.([a-z0-9]{2,5})(\?|$)/i.test(target.pathname)) {
+            ev.preventDefault();
+            window.location.href = PAGE_PROXY + encodeURIComponent(target.toString());
+            return false;
+          }
+        } catch(e){}
+        return;
+      }
+      el = el.parentNode;
+    }
+  }, false);
+})();
+</script>`;
+}
+
 const ANTI_COPY_SNIPPET = `<style id="ksl-anti-copy-css">
 html, body {
   -webkit-user-select: none !important;
   user-select: none !important;
   -webkit-touch-callout: none !important;
 }
-input, textarea {
+input, textarea, select {
   -webkit-user-select: text !important;
   user-select: text !important;
 }
@@ -351,9 +936,17 @@ input, textarea {
 </style>
 <script id="ksl-anti-copy-js">
 (function(){
-  document.addEventListener('contextmenu', function(e){ e.preventDefault(); }, true);
+  document.addEventListener('contextmenu', function(e){
+    var t = e.target;
+    if (t && /^(INPUT|TEXTAREA|SELECT)$/i.test(t.tagName)) return;
+    e.preventDefault();
+  }, true);
   document.addEventListener('dragstart', function(e){ e.preventDefault(); }, true);
-  document.addEventListener('copy', function(e){ e.preventDefault(); }, true);
+  document.addEventListener('copy', function(e){
+    var t = e.target;
+    if (t && /^(INPUT|TEXTAREA|SELECT)$/i.test(t.tagName)) return;
+    e.preventDefault();
+  }, true);
   document.addEventListener('keydown', function(e){
     var k = (e.key || '').toLowerCase();
     if (k === 'printscreen' || k === 'f12') { e.preventDefault(); return false; }
@@ -363,7 +956,7 @@ input, textarea {
 })();
 </script>`;
 
-const SOCIAL_BLOCKER_SNIPPET = `<style id="ksl-social-guard-css">
+const SOCIAL_BLOCKER_SNIPPET = String.raw`<style id="ksl-social-guard-css">
 a[href*="t.me" i],
 a[href*="telegram." i],
 a[href^="tg:" i],
@@ -388,14 +981,21 @@ a[href*="discord.com/invite" i],
   function isBlockedUrl(u){
     return typeof u === 'string' && BLOCK_RE.test(u.trim());
   }
+  function isInteractive(el){
+    if (!el || !el.tagName) return false;
+    var tag = el.tagName.toUpperCase();
+    return tag === 'A' || tag === 'BUTTON' || (el.getAttribute && el.getAttribute('role') === 'button');
+  }
   function isBlockedEl(el){
     if (!el || !el.getAttribute) return false;
     var href = el.getAttribute('href') || '';
     if (isBlockedUrl(href)) return true;
     var onclick = el.getAttribute('onclick') || '';
     if (isBlockedUrl(onclick)) return true;
-    var txt = (el.textContent || '').trim();
-    if (txt.length <= 42 && TEXT_RE.test(txt)) return true;
+    if (isInteractive(el)) {
+      var txt = (el.textContent || '').trim();
+      if (txt.length <= 42 && TEXT_RE.test(txt)) return true;
+    }
     return false;
   }
   function mark(){
@@ -438,21 +1038,165 @@ a[href*="discord.com/invite" i],
 })();
 </script>`;
 
+function shouldProxyScriptUrl(absUrl: URL, targetOrigin: string): boolean {
+  if (absUrl.origin !== targetOrigin) return false;
+  if (HEAVY_VENDOR_RE.test(absUrl.pathname)) return false;
+  if (STATIC_ASSET_EXT_RE.test(absUrl.pathname + absUrl.search)) return false;
+  return true;
+}
+
+function buildJsProxyPrefix(
+  appId: string,
+  serverId: string,
+  viewerToken: string
+): string {
+  return `/api/view?id=${encodeURIComponent(appId)}${
+    serverId ? `&server=${encodeURIComponent(serverId)}` : ''
+  }&vt=${encodeURIComponent(viewerToken)}&js=`;
+}
+
+function resolveJsModuleSpec(
+  spec: string,
+  scriptUrl: URL,
+  targetOrigin: string,
+  jsProxyPrefix: string
+): string {
+  try {
+    const resolved = new URL(spec, scriptUrl);
+    if (shouldProxyScriptUrl(resolved, targetOrigin)) {
+      return `${jsProxyPrefix}${encodeURIComponent(resolved.toString())}`;
+    }
+    return resolved.toString();
+  } catch {
+    return spec;
+  }
+}
+
+function rewriteJsModule(
+  code: string,
+  scriptUrl: URL,
+  targetOrigin: string,
+  jsProxyPrefix: string
+): string {
+  let out = code;
+
+  // 1. Static `from "./..."` / `from "/..."`
+  out = out.replace(
+    /(\bfrom\s*)(["'])(\.\.?\/[^"'\n\\]+|\/(?!\/)[^"'\n\\]+)\2/g,
+    (_m, prefix: string, quote: string, spec: string) =>
+      `${prefix}${quote}${resolveJsModuleSpec(
+        spec,
+        scriptUrl,
+        targetOrigin,
+        jsProxyPrefix
+      )}${quote}`
+  );
+
+  // 2. Side-effect `import "./..."`
+  out = out.replace(
+    /(\bimport\s*)(["'])(\.\.?\/[^"'\n\\]+|\/(?!\/)[^"'\n\\]+)\2/g,
+    (_m, prefix: string, quote: string, spec: string) =>
+      `${prefix}${quote}${resolveJsModuleSpec(
+        spec,
+        scriptUrl,
+        targetOrigin,
+        jsProxyPrefix
+      )}${quote}`
+  );
+
+  // 3. Dynamic `import("./...")`
+  out = out.replace(
+    /(\bimport\s*\(\s*)(["'])(\.\.?\/[^"'\n\\]+|\/(?!\/)[^"'\n\\]+)\2(\s*\))/g,
+    (_m, prefix: string, quote: string, spec: string, suffix: string) =>
+      `${prefix}${quote}${resolveJsModuleSpec(
+        spec,
+        scriptUrl,
+        targetOrigin,
+        jsProxyPrefix
+      )}${quote}${suffix}`
+  );
+
+  // 4. Virtual location reads so client-side routers match the real target route
+  out = out.replace(
+    /(?<![.\w$])(?:(?:window|globalThis|self)\.)?location\.pathname(?!\s*(?:=[^=]|\+=|-=|\+\+|--))/g,
+    '((window.__KSL_LOC__&&window.__KSL_LOC__.pathname)||window.location.pathname)'
+  );
+  out = out.replace(
+    /(?<![.\w$])(?:(?:window|globalThis|self)\.)?location\.search(?!\s*(?:=[^=]|\+=|-=|\+\+|--))/g,
+    '((window.__KSL_LOC__&&window.__KSL_LOC__.search!=null)?window.__KSL_LOC__.search:window.location.search)'
+  );
+  out = out.replace(
+    /(?<![.\w$])(?:(?:window|globalThis|self)\.)?location\.hash(?!\s*(?:=[^=]|\+=|-=|\+\+|--))/g,
+    '((window.__KSL_LOC__&&window.__KSL_LOC__.hash!=null)?window.__KSL_LOC__.hash:window.location.hash)'
+  );
+
+  return out;
+}
+
+function rewriteHtmlScripts(
+  html: string,
+  finalUrl: URL,
+  jsProxyPrefix: string
+): string {
+  // Strip modulepreload for same-origin app scripts so browsers don't double-fetch unproxied copies
+  let out = html.replace(
+    /<link\b[^>]*rel=["']modulepreload["'][^>]*>/gi,
+    (tag) => {
+      const hrefMatch = tag.match(/\bhref=(["'])([^"']+)\1/i);
+      if (!hrefMatch?.[2]) return tag;
+      try {
+        const abs = new URL(hrefMatch[2], finalUrl);
+        if (shouldProxyScriptUrl(abs, finalUrl.origin)) return '';
+      } catch {
+        // Keep tag
+      }
+      return tag;
+    }
+  );
+
+  // Rewrite same-origin external <script src="..."> to pass through &js= rewriter
+  // and drop integrity="..." since the module content gets rewritten.
+  out = out.replace(
+    /<script\b([^>]*?)\bsrc=(["'])([^"']+)\2([^>]*)>/gi,
+    (full, before: string, quote: string, src: string, after: string) => {
+      if (/^(data|blob|javascript):/i.test(src.trim())) return full;
+      try {
+        const abs = new URL(src, finalUrl);
+        if (!shouldProxyScriptUrl(abs, finalUrl.origin)) return full;
+        const proxied = `${jsProxyPrefix}${encodeURIComponent(abs.toString())}`;
+        const cleanedBefore = before.replace(/\bintegrity=(["'])[^"']*\1/gi, '');
+        const cleanedAfter = after.replace(/\bintegrity=(["'])[^"']*\1/gi, '');
+        return `<script${cleanedBefore}src=${quote}${proxied}${quote}${cleanedAfter}>`;
+      } catch {
+        return full;
+      }
+    }
+  );
+
+  return out;
+}
+
 function injectBaseTag(
   html: string,
   finalUrl: URL,
+  appId: string,
+  serverId: string,
+  viewerToken: string,
   blockSocialLinks: boolean,
   securityShieldEnabled: boolean
 ): string {
   const safeBase = escapeHtmlAttr(finalUrl.toString());
+  const jsProxyPrefix = buildJsProxyPrefix(appId, serverId, viewerToken);
+  const spaRuntime = buildSpaRuntimeSnippet(finalUrl, appId, serverId, viewerToken);
   const socialGuard = blockSocialLinks ? SOCIAL_BLOCKER_SNIPPET : '';
   const antiCopy = securityShieldEnabled ? ANTI_COPY_SNIPPET : '';
-  const injection = `<base href="${safeBase}" /><meta name="referrer" content="no-referrer" />${antiCopy}${socialGuard}`;
+  const injection = `<base href="${safeBase}" /><meta name="referrer" content="no-referrer" />${spaRuntime}${antiCopy}${socialGuard}`;
 
-  const cleaned = html.replace(
-    /<meta[^>]+http-equiv=["']?content-security-policy["']?[^>]*>/gi,
-    ''
-  );
+  let cleaned = html
+    .replace(/<meta[^>]+http-equiv=["']?content-security-policy["']?[^>]*>/gi, '')
+    .replace(/<meta[^>]+http-equiv=["']?x-frame-options["']?[^>]*>/gi, '');
+
+  cleaned = rewriteHtmlScripts(cleaned, finalUrl, jsProxyPrefix);
 
   if (/<head[^>]*>/i.test(cleaned)) {
     return cleaned.replace(/<head[^>]*>/i, (match) => `${match}${injection}`);
@@ -507,8 +1251,8 @@ function renderProxyNoticeHtml(title: string, message: string): string {
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>${safeTitle}</title>
 <style>
-body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#060914;color:#f1f5f9;font-family:system-ui,-apple-system,sans-serif;padding:24px;text-align:center}
-.card{max-width:420px;background:#0b1328;border:1px solid rgba(251,191,36,.35);border-radius:20px;padding:24px}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#090806;color:#f1f5f9;font-family:system-ui,-apple-system,sans-serif;padding:24px;text-align:center}
+.card{max-width:400px;background:#14120e;border:1px solid rgba(251,191,36,.35);border-radius:20px;padding:24px}
 h1{font-size:18px;margin:0 0 8px;color:#fde68a}
 p{font-size:13px;line-height:1.55;margin:0;color:#cbd5e1}
 </style>
@@ -540,20 +1284,24 @@ export default async function handler(req: ReqLike, res: ResLike) {
     return;
   }
 
-  if (!isSameOriginViewerRequest(req)) {
+  const appId = getQueryParam(req, 'id');
+  const serverId = getQueryParam(req, 'server');
+  const jsParam = getQueryParam(req, 'js');
+  const pageParam = getQueryParam(req, 'p');
+  const viewerTokenParam = getQueryParam(req, 'vt');
+  const checkOnly = getQueryParam(req, 'check') === '1';
+  const fresh = getQueryParam(req, 'fresh') === '1';
+
+  const isSubRequest = Boolean(jsParam || pageParam);
+  if (!isSubRequest && !isSameOriginViewerRequest(req)) {
     res.status(403).send(
       renderProxyNoticeHtml(
         'Access Blocked',
-        'Direct external access or proxy scraping is strictly prohibited.'
+        'Direct external access is not permitted.'
       )
     );
     return;
   }
-
-  const appId = getQueryParam(req, 'id');
-  const serverId = getQueryParam(req, 'server');
-  const checkOnly = getQueryParam(req, 'check') === '1';
-  const fresh = getQueryParam(req, 'fresh') === '1';
 
   if (!appId || !/^[a-zA-Z0-9_-]{1,80}$/.test(appId)) {
     res.status(400).json({available: false, error: 'Invalid app id'});
@@ -570,17 +1318,19 @@ export default async function handler(req: ReqLike, res: ResLike) {
       res.status(200).json({available: false, reason: 'store_not_configured'});
       return;
     }
-    res.status(503).json({available: false, error: 'Proxy storage not configured'});
+    res
+      .status(503)
+      .json({available: false, error: 'Proxy storage not configured'});
     return;
   }
 
   try {
     const {
-      url: targetUrl,
+      url: registeredUrl,
       blockSocialLinks,
       securityShieldEnabled,
     } = await lookupTarget(config, appId, serverId, fresh);
-    if (!targetUrl) {
+    if (!registeredUrl) {
       if (checkOnly) {
         res.status(200).json({available: false, reason: 'app_not_found'});
         return;
@@ -589,39 +1339,159 @@ export default async function handler(req: ReqLike, res: ResLike) {
       return;
     }
 
-    await assertSafePublicUrl(targetUrl);
+    const registeredParsed = await assertSafePublicUrl(registeredUrl);
+    const targetOrigin = registeredParsed.origin;
+
+    // 1. Sub-request: same-origin JS module proxy with virtual location rewrite
+    if (jsParam) {
+      if (
+        !verifyViewerToken(viewerTokenParam, appId, serverId, targetOrigin) &&
+        !isSameOriginViewerRequest(req)
+      ) {
+        res.status(403).send('// Forbidden');
+        return;
+      }
+      const scriptParsed = await assertSafePublicUrl(jsParam);
+      if (scriptParsed.origin !== targetOrigin) {
+        res.status(403).send('// Cross-origin module rejected');
+        return;
+      }
+      const {response, finalUrl} = await fetchWithSafeRedirects(
+        scriptParsed.toString(),
+        'application/javascript,text/javascript,*/*;q=0.5'
+      );
+      if (finalUrl.origin !== targetOrigin) {
+        res.status(403).send('// Redirect origin mismatch');
+        return;
+      }
+      const buf = await response.arrayBuffer();
+      if (buf.byteLength > MAX_BYTES) {
+        res.status(413).send('// Script exceeds limit');
+        return;
+      }
+      const rawJs = new TextDecoder('utf-8').decode(buf);
+      const jsProxyPrefix = buildJsProxyPrefix(
+        appId,
+        serverId,
+        viewerTokenParam || createViewerToken(appId, serverId, targetOrigin)
+      );
+      const rewrittenJs = rewriteJsModule(
+        rawJs,
+        finalUrl,
+        targetOrigin,
+        jsProxyPrefix
+      );
+      applySecurityHeaders(res, 'private, max-age=600');
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.status(response.status >= 400 ? response.status : 200).send(rewrittenJs);
+      return;
+    }
+
+    // 2. Sub-request: same-origin internal page navigation
+    let effectiveTargetUrl = registeredParsed.toString();
+    if (pageParam) {
+      if (
+        !verifyViewerToken(viewerTokenParam, appId, serverId, targetOrigin) &&
+        !isSameOriginViewerRequest(req)
+      ) {
+        res
+          .status(403)
+          .send(
+            renderProxyNoticeHtml(
+              'Access Blocked',
+              'Session expired. Please reopen this app from the store.'
+            )
+          );
+        return;
+      }
+      const nextParsed = await assertSafePublicUrl(pageParam);
+      if (nextParsed.origin !== targetOrigin) {
+        res
+          .status(403)
+          .send(
+            renderProxyNoticeHtml(
+              'Link Blocked',
+              'External navigation is restricted inside this viewer.'
+            )
+          );
+        return;
+      }
+      effectiveTargetUrl = nextParsed.toString();
+    }
 
     if (checkOnly) {
       res.status(200).json({available: true, mode: 'proxy'});
       return;
     }
 
-    const {response, finalUrl} = await fetchWithSafeRedirects(targetUrl);
+    // 3. Smart direct media/embed handling (YouTube, Drive, Docs, MP4, HLS, Audio, PDF, Telegram)
+    const directMedia = resolveDirectMedia(effectiveTargetUrl);
+    if (directMedia) {
+      applySecurityHeaders(res, 'no-store');
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.status(200).send(renderMediaPlayerHtml(directMedia));
+      return;
+    }
+
+    // 4. Fetch HTML / document from target
+    const {response, finalUrl} = await fetchWithSafeRedirects(effectiveTargetUrl);
     const contentType = (response.headers.get('content-type') || '').toLowerCase();
 
+    // Handle streaming / media content types dynamically (even without file extension)
+    if (
+      contentType.includes('application/vnd.apple.mpegurl') ||
+      contentType.includes('application/x-mpegurl')
+    ) {
+      applySecurityHeaders(res, 'no-store');
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res
+        .status(200)
+        .send(renderMediaPlayerHtml({kind: 'hls', src: finalUrl.toString()}));
+      return;
+    }
+    if (contentType.startsWith('video/')) {
+      applySecurityHeaders(res, 'no-store');
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res
+        .status(200)
+        .send(renderMediaPlayerHtml({kind: 'video', src: finalUrl.toString()}));
+      return;
+    }
+    if (contentType.startsWith('audio/')) {
+      applySecurityHeaders(res, 'no-store');
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res
+        .status(200)
+        .send(renderMediaPlayerHtml({kind: 'audio', src: finalUrl.toString()}));
+      return;
+    }
+
     const contentLength = Number(response.headers.get('content-length') || '0');
-    if (contentLength > MAX_BYTES) {
+    const maxAllowed = contentType.startsWith('application/pdf')
+      ? MAX_PDF_BYTES
+      : MAX_BYTES;
+    if (contentLength > maxAllowed) {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res
         .status(413)
         .send(
           renderProxyNoticeHtml(
             'Large Page Detected',
-            'This page is larger than the proxy limit.'
+            'This page is too large to open in the viewer.'
           )
         );
       return;
     }
 
     const arrayBuf = await response.arrayBuffer();
-    if (arrayBuf.byteLength > MAX_BYTES) {
+    if (arrayBuf.byteLength > maxAllowed) {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res
         .status(413)
         .send(
           renderProxyNoticeHtml(
             'Large Page Detected',
-            'This page is larger than the proxy limit.'
+            'This page is too large to open in the viewer.'
           )
         );
       return;
@@ -640,9 +1510,13 @@ export default async function handler(req: ReqLike, res: ResLike) {
       } catch {
         rawHtml = new TextDecoder('utf-8').decode(arrayBuf);
       }
+      const nextViewerToken = createViewerToken(appId, serverId, finalUrl.origin);
       const rewritten = injectBaseTag(
         rawHtml,
         finalUrl,
+        appId,
+        serverId,
+        nextViewerToken,
         blockSocialLinks,
         securityShieldEnabled
       );
@@ -655,9 +1529,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
     if (
       contentType.startsWith('text/plain') ||
       contentType.startsWith('application/pdf') ||
-      contentType.startsWith('image/') ||
-      contentType.startsWith('audio/') ||
-      contentType.startsWith('video/')
+      contentType.startsWith('image/')
     ) {
       applySecurityHeaders(res, 'private, max-age=60');
       res.setHeader('Content-Type', contentType);

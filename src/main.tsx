@@ -22,11 +22,30 @@ async function clearStaleCachesAndSW(): Promise<void> {
   }
 }
 
+const APP_CACHE_VERSION = 'ksl_v4_smooth';
+
 if (import.meta.env.PROD) {
+  // Flush any older cached bundle (such as earlier overlay builds) once per browser
+  try {
+    if (window.localStorage.getItem('ksl_sw_ver') !== APP_CACHE_VERSION) {
+      window.localStorage.setItem('ksl_sw_ver', APP_CACHE_VERSION);
+      void clearStaleCachesAndSW().finally(() => {
+        window.location.reload();
+      });
+    }
+  } catch {
+    // Ignore storage errors
+  }
+
   // Register service worker in production so Android Chrome enables app install prompt
   let updateSW: (reloadPage?: boolean) => Promise<void> = async () => {};
   updateSW = registerSW({
     immediate: true,
+    onRegisteredSW(_swUrl, reg) {
+      if (reg) {
+        void reg.update().catch(() => undefined);
+      }
+    },
     onNeedRefresh() {
       void updateSW(true);
     },

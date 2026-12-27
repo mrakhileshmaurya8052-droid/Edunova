@@ -809,10 +809,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     },
                   },
                   {
-                    title: 'Anti-Screenshot & Clone Shield',
+                    title: 'Silent Anti-Copy Shield',
                     desc:
                       settings.securityShieldEnabled !== false
-                        ? 'Blackout veil, anti-copy, anti-inspect & anti-print ON'
+                        ? 'Silent anti-copy & inspect block ON (zero popups/overlays)'
                         : 'Shield OFF',
                     active: settings.securityShieldEnabled !== false,
                     onClick: () => {
@@ -820,22 +820,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       onUpdateSettings({securityShieldEnabled: next});
                       setDraft((d) => ({...d, securityShieldEnabled: next}));
                       showToast(
-                        next ? 'Security Shield ON!' : 'Security Shield OFF.'
+                        next ? 'Silent Shield ON!' : 'Silent Shield OFF.'
                       );
                     },
                   },
                   {
-                    title: 'Anti-Leak User Watermark',
-                    desc:
-                      settings.watermarkEnabled !== false
-                        ? 'Stamps user phone & Device ID faintly over screen'
-                        : 'Watermark hidden',
-                    active: settings.watermarkEnabled !== false,
+                    title: 'Smooth Zero-Overlay Mode',
+                    desc: 'No blackout screen, no popup & no watermark during use',
+                    active: true,
                     onClick: () => {
-                      const next = settings.watermarkEnabled === false;
-                      onUpdateSettings({watermarkEnabled: next});
-                      setDraft((d) => ({...d, watermarkEnabled: next}));
-                      showToast(next ? 'Watermark ON!' : 'Watermark OFF.');
+                      onUpdateSettings({watermarkEnabled: false});
+                      setDraft((d) => ({...d, watermarkEnabled: false}));
+                      showToast('Smooth zero-overlay mode is always ON.');
                     },
                   },
                 ].map((c) => (

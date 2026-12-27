@@ -672,8 +672,8 @@ export default async function handler(req: ReqLike, res: ResLike) {
       .status(415)
       .send(
         renderProxyNoticeHtml(
-          'Protected Format',
-          'This resource could not be rendered inside protected proxy view.'
+          'Unable to Open',
+          'This resource could not be opened right now. Tap Reload.'
         )
       );
   } catch {
@@ -686,8 +686,8 @@ export default async function handler(req: ReqLike, res: ResLike) {
       .status(502)
       .send(
         renderProxyNoticeHtml(
-          'Protected View Unavailable',
-          'This website did not respond inside protected proxy mode. Tap Reload.'
+          'Page Unavailable',
+          'This page did not respond right now. Please tap Reload.'
         )
       );
   }

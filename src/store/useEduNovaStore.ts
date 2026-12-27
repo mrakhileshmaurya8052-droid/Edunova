@@ -213,6 +213,7 @@ export function useEduNovaStore() {
   const [session, setSession] = useState<SessionState>(() => loadSession());
   const [storageWarning, setStorageWarning] = useState<string | null>(null);
   const [syncMode, setSyncMode] = useState<SyncMode>('checking');
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [cloudActiveMembers, setCloudActiveMembers] = useState<number | null>(null);
   const stateRef = useRef(state);
@@ -257,6 +258,7 @@ export function useEduNovaStore() {
     const resp = await fetchCloudState();
     if (!resp.configured) {
       setSyncMode('local');
+      setSyncError(resp.error || 'Unavailable');
       setState(localSnapshot);
       setCloudActiveMembers(null);
       setLastSyncedAt(new Date().toISOString());
@@ -264,6 +266,7 @@ export function useEduNovaStore() {
     }
 
     setSyncMode('cloud');
+    setSyncError(null);
     setLastSyncedAt(new Date().toISOString());
     if (typeof resp.activeMembers === 'number') {
       setCloudActiveMembers(resp.activeMembers);
@@ -901,6 +904,7 @@ export function useEduNovaStore() {
     activeMembers,
     storageWarning,
     syncMode,
+    syncError,
     lastSyncedAt,
     unlockAccess,
     logoutSession,

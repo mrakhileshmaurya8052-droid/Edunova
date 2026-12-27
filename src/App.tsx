@@ -35,6 +35,7 @@ export default function App() {
     activeMembers,
     storageWarning,
     syncMode,
+    syncError,
     lastSyncedAt,
     unlockAccess,
     logoutSession,
@@ -136,6 +137,7 @@ export default function App() {
         submissions={submissions}
         activeMembers={activeMembers}
         syncMode={syncMode}
+        syncError={syncError}
         lastSyncedAt={lastSyncedAt}
         onRefresh={refreshFromStorage}
         onManualApprove={manualApproveByPhone}

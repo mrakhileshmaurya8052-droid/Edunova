@@ -55,15 +55,31 @@ export async function fetchCloudState(): Promise<CloudResponse> {
     const resp = await fetch('/api/store', {
       method: 'GET',
       cache: 'no-store',
+      credentials: 'same-origin',
       headers: buildHeaders(false),
     });
     const contentType = resp.headers.get('content-type') || '';
-    if (!resp.ok || !contentType.includes('application/json')) {
-      return {configured: false, state: null};
+    if (!resp.ok) {
+      return {
+        configured: false,
+        state: null,
+        error: `HTTP ${resp.status}`,
+      };
     }
-    return (await resp.json()) as CloudResponse;
+    if (!contentType.includes('application/json')) {
+      return {
+        configured: false,
+        state: null,
+        error: resp.redirected ? 'Auth redirect' : 'Non-JSON response',
+      };
+    }
+    const data = (await resp.json()) as CloudResponse;
+    if (!data.configured && !data.error) {
+      return {...data, error: 'KV_REST_API_URL not set'};
+    }
+    return data;
   } catch {
-    return {configured: false, state: null};
+    return {configured: false, state: null, error: 'Network error'};
   }
 }
 
@@ -71,12 +87,13 @@ export async function postCloudAction(payload: CloudAction): Promise<CloudRespon
   try {
     const resp = await fetch('/api/store', {
       method: 'POST',
+      credentials: 'same-origin',
       headers: buildHeaders(true),
       body: JSON.stringify(payload),
     });
     const contentType = resp.headers.get('content-type') || '';
     if (!contentType.includes('application/json')) {
-      return {configured: false, state: null};
+      return {configured: false, state: null, error: `HTTP ${resp.status}`};
     }
     const data = (await resp.json()) as CloudResponse;
     if (resp.status === 401 && data.configured) {
@@ -84,6 +101,6 @@ export async function postCloudAction(payload: CloudAction): Promise<CloudRespon
     }
     return data;
   } catch {
-    return {configured: false, state: null};
+    return {configured: false, state: null, error: 'Network error'};
   }
 }

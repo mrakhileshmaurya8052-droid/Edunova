@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import express, {type Request, type Response} from 'express';
-import {createServer as createViteServer} from 'vite';
 import storeHandler from './api/store.ts';
 import viewHandler from './api/view.ts';
 import {DEFAULT_STATE} from './src/data/defaults.ts';
@@ -139,6 +138,7 @@ async function startServer() {
   const distDir = path.resolve(process.cwd(), 'dist');
 
   if (!isProd || !fs.existsSync(distDir)) {
+    const {createServer: createViteServer} = await import('vite');
     const vite = await createViteServer({
       server: {middlewareMode: true},
       appType: 'spa',

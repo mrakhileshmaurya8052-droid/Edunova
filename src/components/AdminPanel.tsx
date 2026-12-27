@@ -74,6 +74,7 @@ interface AdminPanelProps {
   submissions: PaymentSubmission[];
   activeMembers: number;
   syncMode: SyncMode;
+  syncError?: string | null;
   lastSyncedAt: string | null;
   onRefresh: () => Promise<unknown>;
   onManualApprove: (
@@ -166,6 +167,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   submissions,
   activeMembers,
   syncMode,
+  syncError,
   lastSyncedAt,
   onRefresh,
   onManualApprove,
@@ -688,7 +690,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         {syncMode === 'local' && (
           <div className="rounded-2xl bg-amber-950/70 border border-amber-400/50 px-4 py-3 flex flex-wrap items-center justify-between gap-2">
             <p className="text-xs font-bold text-amber-100">
-              Backend proxy offline (Local Mode): websites like gbstudys.cc.cd need the live server / KV_REST_API_URL configured to open inside the hidden viewer.
+              Backend proxy offline (Local Mode{syncError ? ` — ${syncError}` : ''}). Hidden link viewer needs the live server (`node server.ts`) or `KV_REST_API_URL` configured on hosting.
             </p>
             <button
               type="button"

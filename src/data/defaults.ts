@@ -1,4 +1,4 @@
-import {AppItem, EduNovaSettings, EduNovaState, HeroSlide} from '../types';
+import type {AppItem, EduNovaSettings, EduNovaState, HeroSlide} from '../types';
 
 export const GENERATED_ASSETS = {
   heroMain: '/src/assets/images/ksl_hero_main_1798362654827.jpg',

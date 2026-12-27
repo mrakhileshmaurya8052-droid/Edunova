@@ -112,6 +112,7 @@ function adaptResponse(res: Response) {
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', true);
   app.use(express.json({limit: '4mb'}));
 
   app.all('/api/store', async (req, res) => {

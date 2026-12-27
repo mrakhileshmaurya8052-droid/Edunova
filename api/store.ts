@@ -59,12 +59,40 @@ function getExpectedOriginHost(req: ReqLike): string {
 }
 
 function isSameOriginAllowed(req: ReqLike): boolean {
+  const secFetchSite = headerValue(req, 'sec-fetch-site').toLowerCase();
+  if (secFetchSite === 'same-origin' || secFetchSite === 'same-site') {
+    return true;
+  }
+  if (secFetchSite === 'cross-site') {
+    return false;
+  }
   const origin = headerValue(req, 'origin');
-  if (!origin) return true; // Direct same-origin GET / server call without Origin header
+  if (!origin) return true;
   try {
     const originHost = new URL(origin).host.toLowerCase();
-    const expected = getExpectedOriginHost(req);
-    return Boolean(expected && originHost === expected);
+    const candidates = [
+      headerValue(req, 'x-forwarded-host'),
+      headerValue(req, 'host'),
+    ]
+      .flatMap((v) => v.split(','))
+      .map((v) => v.trim().toLowerCase())
+      .filter(Boolean);
+    const forwarded = headerValue(req, 'forwarded');
+    const fwdMatch = forwarded.match(/host=([^;,\s"]+)/i);
+    if (fwdMatch?.[1]) candidates.push(fwdMatch[1].toLowerCase());
+
+    if (candidates.includes(originHost)) return true;
+
+    // Allow reverse-proxy setups where Host is rewritten to loopback while Origin is the app's *.run.app domain
+    if (
+      candidates.some(
+        (h) => h.startsWith('127.0.0.1') || h.startsWith('localhost')
+      ) &&
+      (originHost.endsWith('.run.app') || originHost.startsWith('localhost'))
+    ) {
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }

@@ -685,6 +685,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
       {/* Main Content */}
       <main className="flex-1 w-full max-w-6xl mx-auto px-3 sm:px-5 py-5 space-y-5 pb-20">
+        {syncMode === 'local' && (
+          <div className="rounded-2xl bg-amber-950/70 border border-amber-400/50 px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs font-bold text-amber-100">
+              Backend proxy offline (Local Mode): websites like gbstudys.cc.cd need the live server / KV_REST_API_URL configured to open inside the hidden viewer.
+            </p>
+            <button
+              type="button"
+              onClick={() => void handleForceSync()}
+              className="px-3 py-1.5 rounded-full bg-amber-400 text-slate-950 text-[11px] font-extrabold cursor-pointer"
+            >
+              Retry Sync
+            </button>
+          </div>
+        )}
         {settings.maintenanceMode && (
           <div className="rounded-2xl bg-rose-950/70 border border-rose-500/50 px-4 py-3 flex flex-wrap items-center justify-between gap-2">
             <p className="text-xs font-bold text-rose-100 flex items-center gap-2">

@@ -88,25 +88,43 @@ function headerValue(req: ReqLike, name: string): string {
 
 function isSameOriginViewerRequest(req: ReqLike): boolean {
   const secFetchSite = headerValue(req, 'sec-fetch-site').toLowerCase();
-  if (secFetchSite === 'cross-site') return false;
-
-  const expectedHost = (
-    headerValue(req, 'x-forwarded-host') || headerValue(req, 'host') || ''
-  )
-    .split(',')[0]
-    .trim()
-    .toLowerCase();
+  if (secFetchSite === 'same-origin' || secFetchSite === 'same-site') {
+    return true;
+  }
+  if (secFetchSite === 'cross-site') {
+    return false;
+  }
 
   const referer = headerValue(req, 'referer');
-  if (referer && expectedHost) {
-    try {
-      const refHost = new URL(referer).host.toLowerCase();
-      if (refHost !== expectedHost) return false;
-    } catch {
-      return false;
+  if (!referer) return true;
+
+  try {
+    const refHost = new URL(referer).host.toLowerCase();
+    const candidates = [
+      headerValue(req, 'x-forwarded-host'),
+      headerValue(req, 'host'),
+    ]
+      .flatMap((v) => v.split(','))
+      .map((v) => v.trim().toLowerCase())
+      .filter(Boolean);
+    const forwarded = headerValue(req, 'forwarded');
+    const fwdMatch = forwarded.match(/host=([^;,\s"]+)/i);
+    if (fwdMatch?.[1]) candidates.push(fwdMatch[1].toLowerCase());
+
+    if (candidates.includes(refHost)) return true;
+
+    if (
+      candidates.some(
+        (h) => h.startsWith('127.0.0.1') || h.startsWith('localhost')
+      ) &&
+      (refHost.endsWith('.run.app') || refHost.startsWith('localhost'))
+    ) {
+      return true;
     }
+    return false;
+  } catch {
+    return false;
   }
-  return true;
 }
 
 function getViewerTokenSecret(): string {

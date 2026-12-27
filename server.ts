@@ -1,0 +1,160 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import express, {type Request, type Response} from 'express';
+import {createServer as createViteServer} from 'vite';
+import storeHandler from './api/store.ts';
+import viewHandler from './api/view.ts';
+import {DEFAULT_STATE} from './src/data/defaults.ts';
+
+const STATE_KEY = 'edunova_cloud_state_v1';
+const DATA_FILE = path.resolve(process.cwd(), '.ksl-cloud-state.json');
+
+interface LocalKvAdapter {
+  get: (key: string) => Promise<string | null>;
+  set: (key: string, value: string) => Promise<void>;
+}
+
+function createLocalKvAdapter(): LocalKvAdapter {
+  const memory = new Map<string, string>();
+
+  try {
+    if (fs.existsSync(DATA_FILE)) {
+      const raw = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')) as Record<
+        string,
+        string
+      >;
+      for (const [k, v] of Object.entries(raw)) {
+        if (typeof v === 'string') memory.set(k, v);
+      }
+    }
+  } catch {
+    // Start fresh if JSON file is corrupted
+  }
+
+  if (!memory.has(STATE_KEY)) {
+    memory.set(STATE_KEY, JSON.stringify(DEFAULT_STATE));
+    try {
+      fs.writeFileSync(
+        DATA_FILE,
+        JSON.stringify(Object.fromEntries(memory.entries())),
+        'utf8'
+      );
+    } catch {
+      // Read-only filesystem fallback stays in memory
+    }
+  }
+
+  const persist = () => {
+    try {
+      fs.writeFileSync(
+        DATA_FILE,
+        JSON.stringify(Object.fromEntries(memory.entries())),
+        'utf8'
+      );
+    } catch {
+      // Ignore write failures
+    }
+  };
+
+  return {
+    async get(key: string) {
+      return memory.get(key) ?? null;
+    },
+    async set(key: string, value: string) {
+      memory.set(key, value);
+      persist();
+    },
+  };
+}
+
+// Enable persistent local backend store when external Redis/KV env vars are not set
+const hasExternalRedis = Boolean(
+  (process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL) &&
+    (process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN)
+);
+
+if (!hasExternalRedis) {
+  (globalThis as unknown as {__KSL_LOCAL_KV__?: LocalKvAdapter}).__KSL_LOCAL_KV__ =
+    createLocalKvAdapter();
+}
+
+function adaptRequest(req: Request) {
+  return {
+    method: req.method,
+    body: req.body,
+    query: req.query as Record<string, string | string[] | undefined>,
+    headers: req.headers as Record<string, string | string[] | undefined>,
+    url: req.originalUrl || req.url,
+  };
+}
+
+function adaptResponse(res: Response) {
+  const wrapped = {
+    status(code: number) {
+      res.status(code);
+      return wrapped;
+    },
+    json(payload: unknown) {
+      res.json(payload);
+    },
+    send(body: Buffer | string) {
+      res.send(body);
+    },
+    end() {
+      res.end();
+    },
+    setHeader(name: string, value: string) {
+      res.setHeader(name, value);
+    },
+  };
+  return wrapped;
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({limit: '4mb'}));
+
+  app.all('/api/store', async (req, res) => {
+    try {
+      await storeHandler(adaptRequest(req), adaptResponse(res));
+    } catch {
+      if (!res.headersSent) {
+        res.status(500).json({configured: false, error: 'Server error'});
+      }
+    }
+  });
+
+  app.all('/api/view', async (req, res) => {
+    try {
+      await viewHandler(adaptRequest(req), adaptResponse(res));
+    } catch {
+      if (!res.headersSent) {
+        res.status(500).send('Unable to open page');
+      }
+    }
+  });
+
+  const isProd = process.env.NODE_ENV === 'production';
+  const distDir = path.resolve(process.cwd(), 'dist');
+
+  if (!isProd || !fs.existsSync(distDir)) {
+    const vite = await createViteServer({
+      server: {middlewareMode: true},
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    app.use(express.static(distDir));
+    app.get(/^(?!\/api\/).*/, (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  // Always prefer port 3000 for the AI Studio dev/preview app server
+  const port = Number(process.env.APP_PORT || process.env.DEFAULT_APP_PORT || 3000);
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`Khatu Shyam Learning running on http://0.0.0.0:${port}`);
+  });
+}
+
+void startServer();

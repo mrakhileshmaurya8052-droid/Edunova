@@ -172,13 +172,26 @@ function sanitizeSubmissionForOwner(sub: Record<string, unknown>): Record<string
   };
 }
 
+interface LocalKvAdapter {
+  get: (key: string) => Promise<string | null>;
+  set: (key: string, value: string) => Promise<void>;
+}
+
+function getLocalKv(): LocalKvAdapter | null {
+  return (
+    (globalThis as unknown as {__KSL_LOCAL_KV__?: LocalKvAdapter})
+      .__KSL_LOCAL_KV__ ?? null
+  );
+}
+
 function getRedisConfig(): {url: string; token: string} | null {
   const url =
     process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '';
   const token =
     process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '';
-  if (!url || !token) return null;
-  return {url: url.replace(/\/+$/, ''), token};
+  if (url && token) return {url: url.replace(/\/+$/, ''), token};
+  if (getLocalKv()) return {url: '__local__', token: ''};
+  return null;
 }
 
 function safeParseJson<T>(raw: unknown): T | null {
@@ -212,6 +225,19 @@ async function redisCommand(
   config: {url: string; token: string},
   command: string[]
 ): Promise<{result?: unknown; error?: string}> {
+  if (config.url === '__local__') {
+    const localKv = getLocalKv();
+    if (!localKv) throw new Error('Local KV unavailable');
+    const [op, key, val] = command;
+    if (op === 'GET') {
+      return {result: await localKv.get(key)};
+    }
+    if (op === 'SET') {
+      await localKv.set(key, val);
+      return {result: 'OK'};
+    }
+    return {result: null};
+  }
   const resp = await fetch(config.url, {
     method: 'POST',
     headers: {

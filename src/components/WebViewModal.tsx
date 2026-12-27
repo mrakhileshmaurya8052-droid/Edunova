@@ -41,14 +41,9 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
   const media = useMemo(() => resolveHiddenMedia(activeUrl), [activeUrl]);
   const blockSocial = settings.blockSocialLinks !== false;
 
-  const prefersProxy =
-    app.viewerMode === 'proxy' ||
-    (app.viewerMode !== 'direct' &&
-      app.viewerMode !== 'video' &&
-      app.useProxy !== false);
   const useProxy =
     syncMode === 'cloud' &&
-    (!activeUrl.trim() || (media.kind === 'page' && prefersProxy));
+    (!activeUrl.trim() || media.kind === 'page' || app.viewerMode === 'proxy');
 
   const isVideoLike =
     !useProxy &&

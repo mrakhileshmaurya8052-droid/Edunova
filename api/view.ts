@@ -176,13 +176,25 @@ function verifyViewerToken(
   }
 }
 
+interface LocalKvAdapter {
+  get: (key: string) => Promise<string | null>;
+}
+
+function getLocalKv(): LocalKvAdapter | null {
+  return (
+    (globalThis as unknown as {__KSL_LOCAL_KV__?: LocalKvAdapter})
+      .__KSL_LOCAL_KV__ ?? null
+  );
+}
+
 function getRedisConfig(): {url: string; token: string} | null {
   const url =
     process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '';
   const token =
     process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '';
-  if (!url || !token) return null;
-  return {url: url.replace(/\/+$/, ''), token};
+  if (url && token) return {url: url.replace(/\/+$/, ''), token};
+  if (getLocalKv()) return {url: '__local__', token: ''};
+  return null;
 }
 
 function safeParseState(raw: unknown): StoredState | null {
@@ -214,7 +226,7 @@ async function lookupTarget(
   const now = Date.now();
   const compositeKey = serverId ? `${appId}::${serverId}` : appId;
 
-  if (!bypassCache && appsCache && appsCache.expiresAt > now) {
+  if (config.url !== '__local__' && !bypassCache && appsCache && appsCache.expiresAt > now) {
     const cached =
       appsCache.urlMap.get(compositeKey) ?? appsCache.urlMap.get(appId) ?? null;
     if (cached) {
@@ -226,22 +238,32 @@ async function lookupTarget(
     }
   }
 
-  const resp = await fetch(config.url, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${config.token}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(['GET', STATE_KEY]),
-  });
-  if (!resp.ok) {
-    return {url: null, blockSocialLinks: true, securityShieldEnabled: true};
+  let rawResult: unknown = null;
+  if (config.url === '__local__') {
+    const localKv = getLocalKv();
+    if (!localKv) {
+      return {url: null, blockSocialLinks: true, securityShieldEnabled: true};
+    }
+    rawResult = await localKv.get(STATE_KEY);
+  } else {
+    const resp = await fetch(config.url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${config.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(['GET', STATE_KEY]),
+    });
+    if (!resp.ok) {
+      return {url: null, blockSocialLinks: true, securityShieldEnabled: true};
+    }
+    const data = (await resp.json()) as {result?: unknown; error?: string};
+    if (data.error || !data.result) {
+      return {url: null, blockSocialLinks: true, securityShieldEnabled: true};
+    }
+    rawResult = data.result;
   }
-  const data = (await resp.json()) as {result?: unknown; error?: string};
-  if (data.error || !data.result) {
-    return {url: null, blockSocialLinks: true, securityShieldEnabled: true};
-  }
-  const state = safeParseState(data.result);
+  const state = safeParseState(rawResult);
   const apps = Array.isArray(state?.apps) ? state.apps : [];
   const blockSocialLinks = state?.settings?.blockSocialLinks !== false;
   const securityShieldEnabled = state?.settings?.securityShieldEnabled !== false;

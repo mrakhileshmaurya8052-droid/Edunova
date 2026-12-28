@@ -31,9 +31,11 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
   const [videoError, setVideoError] = useState(false);
   const [imgZoomed, setImgZoomed] = useState(false);
   const [blockedToast, setBlockedToast] = useState(false);
+  const [navOverrideSrc, setNavOverrideSrc] = useState<string | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const viewerTokenRef = useRef<string>('');
 
   const activeUrl = server?.url?.trim() || app.url;
   const serverLabel = server?.label?.trim() || 'Server';
@@ -41,7 +43,10 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
   const media = useMemo(() => resolveHiddenMedia(activeUrl), [activeUrl]);
   const blockSocial = settings.blockSocialLinks !== false;
 
-  const useProxy = syncMode !== 'local';
+  // Always keep every opened app hidden behind /api/view so raw URLs are never exposed
+  // in the browser bar, DOM, or iframe src (even during flaky network checks).
+  void syncMode;
+  const useProxy = true;
 
   const isVideoLike =
     !useProxy &&
@@ -59,11 +64,13 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
       ? `&server=${encodeURIComponent(server.id)}`
       : '';
 
-  const effectiveSrc = useProxy
+  const baseSrc = useProxy
     ? `/api/view?id=${encodeURIComponent(app.id)}${serverParam}${
         reloadKey > 0 ? `&fresh=1&r=${reloadKey}` : ''
       }`
     : media.src;
+
+  const effectiveSrc = navOverrideSrc || baseSrc;
 
   // Strict sandbox WITHOUT allow-popups or allow-top-navigation so embedded
   // Telegram / WhatsApp / community links can NEVER escape or open external tabs.
@@ -72,30 +79,116 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
     : 'allow-scripts allow-same-origin allow-forms allow-presentation allow-storage-access-by-user-activation allow-downloads allow-modals';
 
   useEffect(() => {
+    setNavOverrideSrc(null);
+    viewerTokenRef.current = '';
+  }, [app.id, server?.id, reloadKey]);
+
+  useEffect(() => {
     setLoading(true);
     setVideoError(false);
     const timer = window.setTimeout(() => setLoading(false), 2600);
     return () => window.clearTimeout(timer);
   }, [reloadKey, effectiveSrc]);
 
-  // Listen for blocked Telegram / WhatsApp link signals from proxied iframe
+  // Listen for blocked Telegram/WhatsApp signals + authenticated proxy fetch / nav bridges
   useEffect(() => {
-    if (!blockSocial) return;
     const handleMessage = (event: MessageEvent) => {
       if (
-        iframeRef.current &&
-        event.source &&
+        !iframeRef.current ||
+        !event.source ||
         event.source !== iframeRef.current.contentWindow
       ) {
         return;
       }
-      const data = event.data as {type?: string} | null;
-      if (data && data.type === 'ksl-social-blocked') {
+      const data = event.data as {
+        type?: string;
+        vt?: string;
+        url?: string;
+        reqId?: string;
+        method?: string;
+        body?: string;
+        contentType?: string;
+      } | null;
+      if (!data || !data.type) return;
+
+      if (data.type === 'ksl-social-blocked' && blockSocial) {
         setBlockedToast(true);
         if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
         toastTimerRef.current = window.setTimeout(() => {
           setBlockedToast(false);
         }, 2800);
+        return;
+      }
+
+      if (data.type === 'ksl-viewer-init' && typeof data.vt === 'string') {
+        viewerTokenRef.current = data.vt;
+        return;
+      }
+
+      if (
+        data.type === 'ksl-navigate' &&
+        useProxy &&
+        typeof data.url === 'string' &&
+        /^https?:\/\//i.test(data.url)
+      ) {
+        const vt = data.vt || viewerTokenRef.current;
+        if (vt) {
+          setNavOverrideSrc(
+            `/api/view?id=${encodeURIComponent(app.id)}${serverParam}&vt=${encodeURIComponent(
+              vt
+            )}&p=${encodeURIComponent(data.url)}`
+          );
+        }
+        return;
+      }
+
+      if (
+        data.type === 'ksl-proxy-fetch' &&
+        useProxy &&
+        data.reqId &&
+        typeof data.url === 'string' &&
+        /^https?:\/\//i.test(data.url)
+      ) {
+        const reqId = data.reqId;
+        const vt = data.vt || viewerTokenRef.current;
+        const targetWin = event.source as Window;
+        const reqMethod = (data.method || 'GET').toUpperCase();
+        const proxyUrl = `/api/view?id=${encodeURIComponent(
+          app.id
+        )}${serverParam}&vt=${encodeURIComponent(vt)}&res=${encodeURIComponent(
+          data.url
+        )}`;
+        const headers: Record<string, string> = {};
+        if (data.contentType) headers['Content-Type'] = data.contentType;
+        void fetch(proxyUrl, {
+          method: reqMethod,
+          credentials: 'same-origin',
+          headers,
+          body:
+            reqMethod === 'POST' && typeof data.body === 'string'
+              ? data.body
+              : undefined,
+        })
+          .then(async (resp) => {
+            const body = reqMethod === 'HEAD' ? '' : await resp.text();
+            targetWin.postMessage(
+              {
+                type: 'ksl-proxy-fetch-res',
+                reqId,
+                status: resp.status,
+                statusText: resp.statusText,
+                contentType: resp.headers.get('content-type') || '',
+                body,
+              },
+              '*'
+            );
+          })
+          .catch(() => {
+            targetWin.postMessage(
+              {type: 'ksl-proxy-fetch-res', reqId, error: 'Network error'},
+              '*'
+            );
+          });
       }
     };
     window.addEventListener('message', handleMessage);
@@ -103,7 +196,7 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
       window.removeEventListener('message', handleMessage);
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     };
-  }, [blockSocial]);
+  }, [app.id, blockSocial, serverParam, useProxy]);
 
   // Adaptive HLS.js playback for .m3u8 lecture streams
   useEffect(() => {

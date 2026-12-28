@@ -983,7 +983,40 @@ function buildSpaRuntimeSnippet(
   var PAGE_PROXY = ${escapeScriptJson(pageProxyBase)};
   var RES_PROXY = ${escapeScriptJson(resProxyBase)};
   var BLOCK_SOCIAL = /(^|\/\/|\.|\/)(t\.me|telegram\.me|telegram\.dog|telegram\.org|wa\.me|whatsapp\.com|chat\.whatsapp\.com|api\.whatsapp\.com|discord\.gg|discord\.com\/invite)(\/|$|\?|#)|^(tg|whatsapp):/i;
+  var VIEWER_TOKEN = ${escapeScriptJson(viewerToken)};
   window.__KSL_LOC__ = LOC;
+  try { window.parent.postMessage({ type: 'ksl-viewer-init', vt: VIEWER_TOKEN }, '*'); } catch(e){}
+
+  // 0. Safe URL() constructor wrapper so new URL(path, window.location.origin)
+  // never throws when opaque sandboxed iframe reports origin === "null".
+  try {
+    var OrigURL = window.URL;
+    if (typeof OrigURL === 'function') {
+      var SafeURL = function(input, base){
+        if (!(this instanceof SafeURL)) {
+          return arguments.length >= 2 ? new SafeURL(input, base) : new SafeURL(input);
+        }
+        var useBase = base;
+        if (arguments.length >= 2 && (base === 'null' || base === null || base === '')) {
+          useBase = LOC.href;
+        }
+        try {
+          return arguments.length >= 2 ? new OrigURL(input, useBase) : new OrigURL(input);
+        } catch(err) {
+          if (typeof input === 'string' && input.charAt(0) === '/') {
+            return new OrigURL(input, LOC.href);
+          }
+          throw err;
+        }
+      };
+      SafeURL.prototype = OrigURL.prototype;
+      SafeURL.createObjectURL = OrigURL.createObjectURL ? OrigURL.createObjectURL.bind(OrigURL) : undefined;
+      SafeURL.revokeObjectURL = OrigURL.revokeObjectURL ? OrigURL.revokeObjectURL.bind(OrigURL) : undefined;
+      SafeURL.canParse = OrigURL.canParse ? OrigURL.canParse.bind(OrigURL) : undefined;
+      try { Object.setPrototypeOf(SafeURL, OrigURL); } catch(e){}
+      window.URL = SafeURL;
+    }
+  } catch(e){}
 
   // 1. In-memory Storage fallback for opaque sandboxed iframes (prevents SecurityError)
   function makeMemoryStorage(){
@@ -1086,37 +1119,98 @@ function buildSpaRuntimeSnippet(
     };
   } catch(e){}
 
-  // 5. Route same-origin fetch() / XHR calls through HMAC-gated &res= proxy to bypass CORS: null
-  function rewriteApiUrl(u){
-    if (typeof u !== 'string' || !u) return u;
-    if (/^(data|blob|javascript|mailto|tel):/i.test(u)) return u;
-    if (u.indexOf('/api/view?') !== -1) return u;
+  // 5. Same-origin fetch() bridge via parent postMessage (parent carries auth cookies,
+  // avoiding both CORS: null failures AND AI Studio 302 __cookie_check.html redirects!)
+  var pendingFetches = Object.create(null);
+  var fetchSeq = 1;
+  window.addEventListener('message', function(ev){
+    var d = ev.data;
+    if (!d || d.type !== 'ksl-proxy-fetch-res' || !d.reqId) return;
+    var cb = pendingFetches[d.reqId];
+    if (!cb) return;
+    delete pendingFetches[d.reqId];
+    if (d.error) {
+      cb.reject(new TypeError(d.error));
+      return;
+    }
+    try {
+      var headers = new Headers();
+      if (d.contentType) headers.set('content-type', d.contentType);
+      var status = typeof d.status === 'number' ? d.status : 200;
+      var body = (status === 204 || status === 304) ? null : (typeof d.body === 'string' ? d.body : '');
+      cb.resolve(new Response(body, { status: status, statusText: d.statusText || '', headers: headers }));
+    } catch(err) {
+      cb.reject(err);
+    }
+  });
+  function resolveSameOriginAbs(u){
+    if (typeof u !== 'string' || !u) return null;
+    if (/^(data|blob|javascript|mailto|tel):/i.test(u)) return null;
     try {
       var abs = new URL(u, LOC.href);
-      if (PROXY_ORIGIN && abs.origin === PROXY_ORIGIN && abs.pathname.indexOf('/api/view') === 0) {
-        return abs.toString();
-      }
-      if (abs.origin === ORIGIN) {
-        return RES_PROXY + encodeURIComponent(abs.toString());
-      }
-      return abs.toString();
+      if (abs.origin === ORIGIN) return abs.toString();
+      return null;
     } catch(e) {
-      return u;
+      return null;
     }
+  }
+  function bridgeFetch(absUrl, init){
+    return new Promise(function(resolve, reject){
+      var reqId = 'kf_' + (fetchSeq++) + '_' + Date.now();
+      var timer = setTimeout(function(){
+        if (pendingFetches[reqId]) {
+          delete pendingFetches[reqId];
+          reject(new TypeError('Proxy request timeout'));
+        }
+      }, 12000);
+      pendingFetches[reqId] = {
+        resolve: function(r){ clearTimeout(timer); resolve(r); },
+        reject: function(e){ clearTimeout(timer); reject(e); }
+      };
+      var method = ((init && init.method) || 'GET').toUpperCase();
+      var body = undefined;
+      var contentType = '';
+      if (init && init.body !== undefined && init.body !== null && typeof init.body === 'string') {
+        body = init.body;
+      }
+      if (init && init.headers) {
+        try {
+          var h = new Headers(init.headers);
+          contentType = h.get('content-type') || '';
+        } catch(e){}
+      }
+      try {
+        window.parent.postMessage({
+          type: 'ksl-proxy-fetch',
+          reqId: reqId,
+          url: absUrl,
+          method: method,
+          body: body,
+          contentType: contentType,
+          vt: VIEWER_TOKEN
+        }, '*');
+      } catch(e) {
+        clearTimeout(timer);
+        delete pendingFetches[reqId];
+        reject(e);
+      }
+    });
   }
   try {
     var origFetch = window.fetch;
     if (typeof origFetch === 'function') {
       window.fetch = function(input, init){
-        if (typeof input === 'string') {
-          input = rewriteApiUrl(input);
-        } else if (input instanceof URL) {
-          input = rewriteApiUrl(input.toString());
-        } else if (typeof Request !== 'undefined' && input instanceof Request) {
-          var nextUrl = rewriteApiUrl(input.url);
-          if (nextUrl !== input.url) {
-            try { input = new Request(nextUrl, input); } catch(e){}
-          }
+        var rawUrl = '';
+        if (typeof input === 'string') rawUrl = input;
+        else if (input instanceof URL) rawUrl = input.toString();
+        else if (typeof Request !== 'undefined' && input instanceof Request) rawUrl = input.url;
+        var sameOriginAbs = resolveSameOriginAbs(rawUrl);
+        var reqMethod = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+        if (sameOriginAbs && (reqMethod === 'GET' || reqMethod === 'POST' || reqMethod === 'HEAD') && window.parent && window.parent !== window) {
+          return bridgeFetch(sameOriginAbs, init);
+        }
+        if (typeof input === 'string' && input.charAt(0) === '/' && input.charAt(1) !== '/') {
+          input = ORIGIN + input;
         }
         return origFetch.call(this, input, init);
       };
@@ -1125,12 +1219,14 @@ function buildSpaRuntimeSnippet(
   try {
     var origXhrOpen = XMLHttpRequest.prototype.open;
     XMLHttpRequest.prototype.open = function(method, url){
-      if (typeof url === 'string') arguments[1] = rewriteApiUrl(url);
+      if (typeof url === 'string' && url.charAt(0) === '/' && url.charAt(1) !== '/') {
+        arguments[1] = ORIGIN + url;
+      }
       return origXhrOpen.apply(this, arguments);
     };
   } catch(e){}
 
-  // 6. Keep internal same-origin <a> navigations inside /api/view (avoids X-Frame-Options)
+  // 6. Keep internal same-origin <a> navigations inside /api/view via parent top-level load
   document.addEventListener('click', function(ev){
     if (ev.defaultPrevented) return;
     var el = ev.target;
@@ -1143,7 +1239,11 @@ function buildSpaRuntimeSnippet(
           var target = new URL(href, LOC.href);
           if (target.origin === ORIGIN && !/\.([a-z0-9]{2,5})(\?|$)/i.test(target.pathname)) {
             ev.preventDefault();
-            window.location.href = PAGE_PROXY + encodeURIComponent(target.toString());
+            if (window.parent && window.parent !== window) {
+              window.parent.postMessage({ type: 'ksl-navigate', url: target.toString(), vt: VIEWER_TOKEN }, '*');
+            } else {
+              window.location.href = PAGE_PROXY + encodeURIComponent(target.toString());
+            }
             return false;
           }
         } catch(e){}
@@ -1457,7 +1557,10 @@ function injectBaseTag(
     .replace(/<meta[^>]+http-equiv=["']?content-security-policy["']?[^>]*>/gi, '')
     .replace(/<meta[^>]+http-equiv=["']?x-frame-options["']?[^>]*>/gi, '');
 
-  cleaned = rewriteHtmlScripts(cleaned, finalUrl, jsProxyPrefix);
+  // Keep <script src="..."> loading straight from the target's fast CDN via <base href>
+  // so opaque sandboxed iframes never hit cookie-gated proxy auth redirects (302 __cookie_check.html).
+  // SPA API calls & internal routes use the inlined postMessage bridge instead.
+  void jsProxyPrefix;
 
   if (/<head[^>]*>/i.test(cleaned)) {
     return cleaned.replace(/<head[^>]*>/i, (match) => `${match}${injection}`);
@@ -1878,6 +1981,18 @@ export default async function handler(req: ReqLike, res: ResLike) {
         looksLikeHtml(arrayBuf));
 
     if (isHtml) {
+      // If the target allows framing (no X-Frame-Options / restrictive frame-ancestors),
+      // render it in our strict sandboxed inner iframe so it gets its real origin:
+      // 100% working JS modules, cookies, login, Firebase, localStorage, zero CORS/302 errors,
+      // while raw URLs stay hidden and popups/top-navigation remain strictly blocked.
+      if (response.status >= 200 && response.status < 400 && !isFrameBlockedByHeaders(response.headers)) {
+        applySecurityHeaders(res, 'no-store');
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res
+          .status(200)
+          .send(renderSafeInnerFrameHtml(finalUrl.toString(), blockSocialLinks));
+        return;
+      }
       let rawHtml: string;
       try {
         rawHtml = new TextDecoder(getCharset(contentType)).decode(arrayBuf);

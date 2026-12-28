@@ -127,9 +127,18 @@ async function startServer() {
   app.all('/api/view', async (req, res) => {
     try {
       await viewHandler(adaptRequest(req), adaptResponse(res));
-    } catch {
+    } catch (err) {
+      console.error('[api/view]', err instanceof Error ? err.message : err);
       if (!res.headersSent) {
-        res.status(500).send('Unable to open page');
+        if (String(req.query?.format || '') === 'json') {
+          res.status(200).json({
+            mode: 'error',
+            title: 'Page Unavailable',
+            message: 'Unable to open this app right now. Please tap Reload.',
+          });
+        } else {
+          res.status(500).send('Unable to open page');
+        }
       }
     }
   });

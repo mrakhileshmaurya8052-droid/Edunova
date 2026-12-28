@@ -19,6 +19,7 @@
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import net from 'node:net';
+import {DEFAULT_APPS} from '../src/data/defaults.ts';
 
 const STATE_KEY = 'edunova_cloud_state_v1';
 const MAX_REDIRECTS = 3;
@@ -87,17 +88,33 @@ function headerValue(req: ReqLike, name: string): string {
   return '';
 }
 
+function isTrustedPreviewHost(host: string): boolean {
+  const h = host.toLowerCase();
+  return (
+    h === 'aistudio.google.com' ||
+    h === 'makersuite.google.com' ||
+    h === 'aistudio.corp.google.com' ||
+    h.endsWith('.run.app') ||
+    h.startsWith('localhost') ||
+    h.startsWith('127.0.0.1')
+  );
+}
+
 function isSameOriginViewerRequest(req: ReqLike): boolean {
+  // Custom header set by WebViewModal fetch() — cross-site <iframe> hotlinks cannot set this
+  if (headerValue(req, 'x-ksl-viewer') === '1') {
+    return true;
+  }
+
   const secFetchSite = headerValue(req, 'sec-fetch-site').toLowerCase();
   if (secFetchSite === 'same-origin' || secFetchSite === 'same-site') {
     return true;
   }
-  if (secFetchSite === 'cross-site') {
-    return false;
-  }
 
   const referer = headerValue(req, 'referer');
-  if (!referer) return true;
+  if (!referer) {
+    return secFetchSite !== 'cross-site';
+  }
 
   try {
     const refHost = new URL(referer).host.toLowerCase();
@@ -113,19 +130,22 @@ function isSameOriginViewerRequest(req: ReqLike): boolean {
     if (fwdMatch?.[1]) candidates.push(fwdMatch[1].toLowerCase());
 
     if (candidates.includes(refHost)) return true;
+    if (isTrustedPreviewHost(refHost)) return true;
 
-    if (
-      candidates.some(
-        (h) => h.startsWith('127.0.0.1') || h.startsWith('localhost')
-      ) &&
-      (refHost.endsWith('.run.app') || refHost.startsWith('localhost'))
-    ) {
-      return true;
-    }
     return false;
   } catch {
-    return false;
+    return secFetchSite !== 'cross-site';
   }
+}
+
+function lookupDefaultAppUrl(appId: string, serverId: string): string | null {
+  const match = DEFAULT_APPS.find((a) => a.id === appId);
+  if (!match) return null;
+  if (serverId && Array.isArray(match.servers)) {
+    const srv = match.servers.find((s) => s.id === serverId);
+    if (srv?.url?.trim()) return srv.url.trim();
+  }
+  return match.url?.trim() || match.servers?.[0]?.url?.trim() || null;
 }
 
 function getViewerTokenSecret(): string {
@@ -1759,9 +1779,18 @@ export default async function handler(req: ReqLike, res: ResLike) {
   }
 
   const config = getRedisConfig();
-  if (!config) {
+  const fallbackDefaultUrl = lookupDefaultAppUrl(appId, serverId);
+  if (!config && !fallbackDefaultUrl) {
     if (checkOnly) {
       res.status(200).json({available: false, reason: 'store_not_configured'});
+      return;
+    }
+    if (wantsJson) {
+      res.status(200).json({
+        mode: 'error',
+        title: 'Server Unavailable',
+        message: 'App storage is starting up. Please tap Reload in a moment.',
+      });
       return;
     }
     res
@@ -1771,14 +1800,23 @@ export default async function handler(req: ReqLike, res: ResLike) {
   }
 
   try {
-    const {
-      url: registeredUrl,
-      blockSocialLinks,
-      securityShieldEnabled,
-    } = await lookupTarget(config, appId, serverId, fresh);
+    const lookedUp = config
+      ? await lookupTarget(config, appId, serverId, fresh)
+      : {url: null, blockSocialLinks: true, securityShieldEnabled: true};
+    const registeredUrl = lookedUp.url || fallbackDefaultUrl;
+    const blockSocialLinks = lookedUp.blockSocialLinks;
+    const securityShieldEnabled = lookedUp.securityShieldEnabled;
     if (!registeredUrl) {
       if (checkOnly) {
         res.status(200).json({available: false, reason: 'app_not_found'});
+        return;
+      }
+      if (wantsJson) {
+        res.status(200).json({
+          mode: 'error',
+          title: 'App Not Found',
+          message: 'This app link is missing on the server. Re-save it in Admin.',
+        });
         return;
       }
       res.status(404).json({available: false, error: 'App not found'});

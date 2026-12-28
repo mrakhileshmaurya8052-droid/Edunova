@@ -25,7 +25,7 @@ type ResolvedPayload =
     }
   | {mode: 'proxy'; html: string; viewerToken?: string}
   | {mode: 'card'; html: string; kind?: string}
-  | {mode: 'error'; title?: string; message?: string};
+  | {mode: 'error'; title?: string; message?: string; needsPageReload?: boolean};
 
 export const WebViewModal: React.FC<WebViewModalProps> = ({
   app,
@@ -63,9 +63,11 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
     viewerTokenRef.current = '';
   }, [app.id, server?.id, reloadKey]);
 
-  // Fetch viewer resolution via authenticated same-origin fetch() so AI Studio
-  // cookies are always sent (prevents 302 __cookie_check.html and frame-ancestors
-  // blocks, and eliminates double-sandbox stripping allow-same-origin).
+  const activeUrl = server?.url?.trim() || app.url?.trim() || '';
+
+  // Fetch viewer resolution via authenticated same-origin fetch() with X-KSL-Viewer
+  // header so AI Studio cookies are sent, false 403s are prevented, and double-sandbox
+  // never strips allow-same-origin from trusted websites.
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
@@ -77,62 +79,110 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
     const controller = new AbortController();
     const fallbackTimer = window.setTimeout(() => {
       if (!cancelled) setLoading(false);
-    }, 9000);
+    }, 10000);
 
-    fetch(url, {
-      method: 'GET',
-      credentials: 'same-origin',
-      cache: 'no-store',
-      signal: controller.signal,
-    })
-      .then(async (resp) => {
+    const tryLocalFallback = (): boolean => {
+      if (!activeUrl || !/^https?:\/\//i.test(activeUrl)) return false;
+      setResolved({
+        mode: 'inner',
+        innerUrl: activeUrl,
+        referrerPolicy: 'no-referrer',
+        kind: 'site',
+      });
+      return true;
+    };
+
+    const loadViewer = async (attempt: number) => {
+      try {
+        const resp = await fetch(url, {
+          method: 'GET',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: {'X-KSL-Viewer': '1'},
+          signal: controller.signal,
+        });
         const ct = (resp.headers.get('content-type') || '').toLowerCase();
-        if (!resp.ok || !ct.includes('application/json')) {
-          // If server returned raw HTML (e.g. non-JSON fallback), still render safely in srcDoc
-          if (resp.ok && ct.includes('text/html')) {
-            const html = await resp.text();
-            if (!cancelled) {
-              setResolved({mode: 'card', html});
-              setLoading(false);
-            }
+
+        if (!resp.ok) {
+          if (attempt === 0 && (resp.status === 502 || resp.status === 503 || resp.status === 504)) {
+            await loadViewer(1);
             return;
           }
-          if (!cancelled) {
-            setResolved({
-              mode: 'error',
-              title: 'Unable to Load',
-              message: 'Please tap Reload to retry opening this app.',
-            });
+          if (cancelled) return;
+          if (tryLocalFallback()) return;
+          setResolved({
+            mode: 'error',
+            title: 'Unable to Load',
+            message: `Server returned HTTP ${resp.status}. Please tap Reload or refresh the app.`,
+          });
+          setLoading(false);
+          return;
+        }
+
+        if (ct.includes('application/json')) {
+          const data = (await resp.json()) as ResolvedPayload;
+          if (cancelled) return;
+          if (data.mode === 'proxy' && data.viewerToken) {
+            viewerTokenRef.current = data.viewerToken;
+          }
+          setResolved(data);
+          if (data.mode === 'error' || data.mode === 'card') {
             setLoading(false);
           }
           return;
         }
-        const data = (await resp.json()) as ResolvedPayload;
-        if (cancelled) return;
-        if (data.mode === 'proxy' && data.viewerToken) {
-          viewerTokenRef.current = data.viewerToken;
-        }
-        setResolved(data);
-        if (data.mode === 'error' || data.mode === 'card') {
+
+        if (ct.includes('text/html')) {
+          const html = await resp.text();
+          if (cancelled) return;
+          if (html.includes('__cookie_check') || html.includes('_aistudio-iframe.js')) {
+            if (tryLocalFallback()) return;
+            setResolved({
+              mode: 'error',
+              title: 'Session Refresh Needed',
+              message: 'Please tap Refresh App once so your session refreshes, then open this app again.',
+              needsPageReload: true,
+            });
+            setLoading(false);
+            return;
+          }
+          setResolved({mode: 'card', html});
           setLoading(false);
+          return;
         }
-      })
-      .catch((err) => {
+
+        if (cancelled) return;
+        if (tryLocalFallback()) return;
+        setResolved({
+          mode: 'error',
+          title: 'Unable to Load',
+          message: 'Unexpected server response. Please tap Reload.',
+        });
+        setLoading(false);
+      } catch (err) {
         if (cancelled || (err instanceof Error && err.name === 'AbortError')) return;
+        if (attempt === 0) {
+          await loadViewer(1);
+          return;
+        }
+        if (tryLocalFallback()) return;
         setResolved({
           mode: 'error',
           title: 'Connection Interrupted',
           message: 'Please check your internet connection and tap Reload.',
         });
         setLoading(false);
-      });
+      }
+    };
+
+    void loadViewer(0);
 
     return () => {
       cancelled = true;
       window.clearTimeout(fallbackTimer);
       controller.abort();
     };
-  }, [effectiveSrc]);
+  }, [activeUrl, effectiveSrc]);
 
   // Listen for blocked Telegram/WhatsApp signals + authenticated proxy fetch / nav bridges
   useEffect(() => {
@@ -200,7 +250,7 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
         )}${serverParam}&vt=${encodeURIComponent(vt)}&res=${encodeURIComponent(
           data.url
         )}`;
-        const headers: Record<string, string> = {};
+        const headers: Record<string, string> = {'X-KSL-Viewer': '1'};
         if (data.contentType) headers['Content-Type'] = data.contentType;
         void fetch(proxyUrl, {
           method: reqMethod,
@@ -312,11 +362,17 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
               </p>
               <button
                 type="button"
-                onClick={() => setReloadKey((k) => k + 1)}
+                onClick={() => {
+                  if (resolved.needsPageReload) {
+                    window.location.reload();
+                  } else {
+                    setReloadKey((k) => k + 1);
+                  }
+                }}
                 className="min-h-[42px] px-5 rounded-full bg-gradient-to-r from-amber-300 to-orange-500 text-slate-950 font-display text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
-                Reload
+                {resolved.needsPageReload ? 'Refresh App' : 'Reload'}
               </button>
             </div>
           </div>

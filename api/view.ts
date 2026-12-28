@@ -1637,7 +1637,73 @@ function applySecurityHeaders(res: ResLike, cacheControl = 'no-store') {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Permissions-Policy', 'display-capture=()');
-  res.setHeader('Content-Security-Policy', "frame-ancestors 'self'");
+  res.setHeader(
+    'Content-Security-Policy',
+    "frame-ancestors 'self' https://aistudio.google.com https://makersuite.google.com https://aistudio.corp.google.com"
+  );
+}
+
+function sendMediaPayload(
+  res: ResLike,
+  wantsJson: boolean,
+  media: ServerMediaMatch
+) {
+  applySecurityHeaders(res, 'no-store');
+  if (media.kind === 'embed') {
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  }
+  if (wantsJson) {
+    if (media.kind === 'embed') {
+      res.status(200).json({
+        mode: 'inner',
+        innerUrl: media.src,
+        referrerPolicy: 'strict-origin-when-cross-origin',
+        kind: media.kind,
+      });
+      return;
+    }
+    if (media.kind === 'pdf') {
+      res.status(200).json({
+        mode: 'inner',
+        innerUrl: `https://docs.google.com/gview?embedded=true&url=${encodeURIComponent(
+          media.src
+        )}`,
+        referrerPolicy: 'no-referrer',
+        kind: media.kind,
+      });
+      return;
+    }
+    res.status(200).json({
+      mode: 'card',
+      html: renderMediaPlayerHtml(media),
+      kind: media.kind,
+    });
+    return;
+  }
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.status(200).send(renderMediaPlayerHtml(media));
+}
+
+function sendInnerPayload(
+  res: ResLike,
+  wantsJson: boolean,
+  targetUrl: string,
+  blockSocialLinks: boolean
+) {
+  applySecurityHeaders(res, 'no-store');
+  if (wantsJson) {
+    res.status(200).json({
+      mode: 'inner',
+      innerUrl: targetUrl,
+      referrerPolicy: 'no-referrer',
+      kind: 'site',
+    });
+    return;
+  }
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res
+    .status(200)
+    .send(renderSafeInnerFrameHtml(targetUrl, blockSocialLinks));
 }
 
 export default async function handler(req: ReqLike, res: ResLike) {
@@ -1651,6 +1717,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
   const pageParam = getQueryParam(req, 'p');
   const viewerTokenParam = getQueryParam(req, 'vt');
   const checkOnly = getQueryParam(req, 'check') === '1';
+  const wantsJson = getQueryParam(req, 'format') === 'json';
   const fresh = getQueryParam(req, 'fresh') === '1';
   const proxyOrigin = getProxyOrigin(req);
 
@@ -1857,12 +1924,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
     // 3. Smart direct media/embed handling (YouTube, Drive, Docs, MP4, HLS, Audio, PDF, Telegram)
     const directMedia = resolveDirectMedia(effectiveTargetUrl);
     if (directMedia) {
-      applySecurityHeaders(res, 'no-store');
-      if (directMedia.kind === 'embed') {
-        res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-      }
-      res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res.status(200).send(renderMediaPlayerHtml(directMedia));
+      sendMediaPayload(res, wantsJson, directMedia);
       return;
     }
 
@@ -1872,9 +1934,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
       effectiveTargetUrl = unwrappedUrl;
       const unwrappedMedia = resolveDirectMedia(effectiveTargetUrl);
       if (unwrappedMedia) {
-        applySecurityHeaders(res, 'no-store');
-        res.setHeader('Content-Type', 'text/html; charset=utf-8');
-        res.status(200).send(renderMediaPlayerHtml(unwrappedMedia));
+        sendMediaPayload(res, wantsJson, unwrappedMedia);
         return;
       }
     }
@@ -1891,11 +1951,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
       // Upstream unreachable from cloud IP (e.g. gov TLS/geo block like ncert.nic.in):
       // fall back to strict sandboxed inner iframe so the student's browser loads it directly
       // while keeping raw URLs completely hidden from the store UI.
-      applySecurityHeaders(res, 'no-store');
-      res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res
-        .status(200)
-        .send(renderSafeInnerFrameHtml(effectiveTargetUrl, blockSocialLinks));
+      sendInnerPayload(res, wantsJson, effectiveTargetUrl, blockSocialLinks);
       return;
     }
     const contentType = (response.headers.get('content-type') || '').toLowerCase();
@@ -1906,11 +1962,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
       (response.status === 403 || response.status === 429 || response.status === 503) &&
       !isFrameBlockedByHeaders(response.headers)
     ) {
-      applySecurityHeaders(res, 'no-store');
-      res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res
-        .status(200)
-        .send(renderSafeInnerFrameHtml(finalUrl.toString(), blockSocialLinks));
+      sendInnerPayload(res, wantsJson, finalUrl.toString(), blockSocialLinks);
       return;
     }
 
@@ -1919,27 +1971,15 @@ export default async function handler(req: ReqLike, res: ResLike) {
       contentType.includes('application/vnd.apple.mpegurl') ||
       contentType.includes('application/x-mpegurl')
     ) {
-      applySecurityHeaders(res, 'no-store');
-      res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res
-        .status(200)
-        .send(renderMediaPlayerHtml({kind: 'hls', src: finalUrl.toString()}));
+      sendMediaPayload(res, wantsJson, {kind: 'hls', src: finalUrl.toString()});
       return;
     }
     if (contentType.startsWith('video/')) {
-      applySecurityHeaders(res, 'no-store');
-      res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res
-        .status(200)
-        .send(renderMediaPlayerHtml({kind: 'video', src: finalUrl.toString()}));
+      sendMediaPayload(res, wantsJson, {kind: 'video', src: finalUrl.toString()});
       return;
     }
     if (contentType.startsWith('audio/')) {
-      applySecurityHeaders(res, 'no-store');
-      res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res
-        .status(200)
-        .send(renderMediaPlayerHtml({kind: 'audio', src: finalUrl.toString()}));
+      sendMediaPayload(res, wantsJson, {kind: 'audio', src: finalUrl.toString()});
       return;
     }
 
@@ -1982,15 +2022,11 @@ export default async function handler(req: ReqLike, res: ResLike) {
 
     if (isHtml) {
       // If the target allows framing (no X-Frame-Options / restrictive frame-ancestors),
-      // render it in our strict sandboxed inner iframe so it gets its real origin:
-      // 100% working JS modules, cookies, login, Firebase, localStorage, zero CORS/302 errors,
-      // while raw URLs stay hidden and popups/top-navigation remain strictly blocked.
+      // render it in a direct sandboxed iframe with real origin (allow-same-origin) so
+      // JS modules, cookies, login, Firebase, localStorage, and video players work 100%,
+      // while popups/top-navigation remain strictly blocked and /api/store hides all URLs.
       if (response.status >= 200 && response.status < 400 && !isFrameBlockedByHeaders(response.headers)) {
-        applySecurityHeaders(res, 'no-store');
-        res.setHeader('Content-Type', 'text/html; charset=utf-8');
-        res
-          .status(200)
-          .send(renderSafeInnerFrameHtml(finalUrl.toString(), blockSocialLinks));
+        sendInnerPayload(res, wantsJson, finalUrl.toString(), blockSocialLinks);
         return;
       }
       let rawHtml: string;
@@ -2011,6 +2047,14 @@ export default async function handler(req: ReqLike, res: ResLike) {
         securityShieldEnabled
       );
       applySecurityHeaders(res, 'no-store');
+      if (wantsJson) {
+        res.status(200).json({
+          mode: 'proxy',
+          html: rewritten,
+          viewerToken: nextViewerToken,
+        });
+        return;
+      }
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.status(response.status >= 400 ? response.status : 200).send(rewritten);
       return;
@@ -2021,6 +2065,16 @@ export default async function handler(req: ReqLike, res: ResLike) {
       contentType.startsWith('application/pdf') ||
       contentType.startsWith('image/')
     ) {
+      if (wantsJson) {
+        if (contentType.startsWith('application/pdf')) {
+          sendMediaPayload(res, true, {kind: 'pdf', src: finalUrl.toString()});
+          return;
+        }
+        if (contentType.startsWith('image/')) {
+          sendMediaPayload(res, true, {kind: 'image', src: finalUrl.toString()});
+          return;
+        }
+      }
       applySecurityHeaders(res, 'private, max-age=60');
       res.setHeader('Content-Type', contentType);
       res
@@ -2029,6 +2083,14 @@ export default async function handler(req: ReqLike, res: ResLike) {
       return;
     }
 
+    if (wantsJson) {
+      res.status(200).json({
+        mode: 'error',
+        title: 'Unable to Open',
+        message: 'This resource could not be opened right now. Tap Reload.',
+      });
+      return;
+    }
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res
       .status(415)
@@ -2041,6 +2103,14 @@ export default async function handler(req: ReqLike, res: ResLike) {
   } catch {
     if (checkOnly) {
       res.status(200).json({available: false, reason: 'blocked_or_unreachable'});
+      return;
+    }
+    if (wantsJson) {
+      res.status(200).json({
+        mode: 'error',
+        title: 'Page Unavailable',
+        message: 'This page did not respond right now. Please tap Reload.',
+      });
       return;
     }
     res.setHeader('Content-Type', 'text/html; charset=utf-8');

@@ -30,6 +30,16 @@ export interface CloudResponse {
   submission?: PaymentSubmission | null;
   activeMembers?: number | null;
   healthResults?: LinkHealthResult[];
+  modeResult?: {
+    status: number;
+    ok: boolean;
+    latencyMs: number;
+    mode: 'SAFE-INNER' | 'SPA-PROXY' | 'MEDIA' | 'BLOCKED' | 'ERROR';
+    error?: string;
+    urlHost?: string;
+    recommendedLabel: string;
+    recommendedViewerMode: 'proxy' | 'direct' | 'video' | 'pdf';
+  };
   checkedAt?: string;
   error?: string;
 }
@@ -70,6 +80,7 @@ export type CloudAction =
   | {action: 'addApp'; app: AppItem}
   | {action: 'deleteApp'; id: string}
   | {action: 'bulkUpdateApps'; ids: string[]; op: BulkAppOp; value?: string}
+  | {action: 'detectMode'; url: string}
   | {action: 'checkLinks'; appIds?: string[]}
   | {action: 'clearAuditLogs'}
   | {action: 'resetApps'; apps: AppItem[]}

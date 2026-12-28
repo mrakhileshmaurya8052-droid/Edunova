@@ -1038,6 +1038,42 @@ export default async function handler(req: ReqLike, res: ResLike) {
           }
           break;
         }
+        case 'detectMode': {
+          const b = body as {url?: unknown};
+          const rawUrl = typeof b.url === 'string' ? b.url.trim() : '';
+          if (!rawUrl) {
+            res.status(400).json({configured: true, error: 'URL is required'});
+            return;
+          }
+          const ping = await pingServerLink(rawUrl);
+          const recommendedLabel =
+            ping.mode === 'SAFE-INNER'
+              ? 'Safe Hidden Frame (Recommended)'
+              : ping.mode === 'SPA-PROXY'
+                ? 'SPA Proxy Bridge (Recommended)'
+                : ping.mode === 'MEDIA'
+                  ? 'Native Media / Embed Player (Recommended)'
+                  : ping.mode === 'BLOCKED'
+                    ? 'Blocked / Internal Host'
+                    : 'Unreachable / Timeout';
+          const recommendedViewerMode =
+            ping.mode === 'MEDIA'
+              ? /\.pdf(\?|$)/i.test(rawUrl)
+                ? 'pdf'
+                : /\.(mp4|m3u8|webm|mp3)|youtube|youtu\.be|vimeo/i.test(rawUrl)
+                  ? 'video'
+                  : 'proxy'
+              : 'proxy';
+          res.status(200).json({
+            configured: true,
+            modeResult: {
+              ...ping,
+              recommendedLabel,
+              recommendedViewerMode,
+            },
+          });
+          return;
+        }
         case 'checkLinks': {
           const b = body as {appIds?: unknown};
           const filterIds =

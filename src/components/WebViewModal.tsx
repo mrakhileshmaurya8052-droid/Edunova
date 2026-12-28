@@ -1,15 +1,12 @@
-import React, {useEffect, useMemo, useRef, useState} from 'react';
-import Hls from 'hls.js';
+import React, {useEffect, useRef, useState} from 'react';
 import {
+  AlertCircle,
   ArrowLeft,
   RefreshCw,
   ShieldBan,
-  ZoomIn,
-  ZoomOut,
 } from 'lucide-react';
 import {SyncMode} from '../store/useEduNovaStore';
 import {AppItem, EduNovaSettings, ServerLink} from '../types';
-import {resolveHiddenMedia} from '../utils/media';
 
 interface WebViewModalProps {
   app: AppItem;
@@ -19,6 +16,17 @@ interface WebViewModalProps {
   onClose: () => void;
 }
 
+type ResolvedPayload =
+  | {
+      mode: 'inner';
+      innerUrl: string;
+      referrerPolicy?: 'no-referrer' | 'strict-origin-when-cross-origin';
+      kind?: string;
+    }
+  | {mode: 'proxy'; html: string; viewerToken?: string}
+  | {mode: 'card'; html: string; kind?: string}
+  | {mode: 'error'; title?: string; message?: string};
+
 export const WebViewModal: React.FC<WebViewModalProps> = ({
   app,
   server,
@@ -26,69 +34,105 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
   syncMode,
   onClose,
 }) => {
+  void syncMode;
   const [reloadKey, setReloadKey] = useState(0);
   const [loading, setLoading] = useState(true);
-  const [videoError, setVideoError] = useState(false);
-  const [imgZoomed, setImgZoomed] = useState(false);
   const [blockedToast, setBlockedToast] = useState(false);
   const [navOverrideSrc, setNavOverrideSrc] = useState<string | null>(null);
+  const [resolved, setResolved] = useState<ResolvedPayload | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const viewerTokenRef = useRef<string>('');
 
-  const activeUrl = server?.url?.trim() || app.url;
   const serverLabel = server?.label?.trim() || 'Server';
-
-  const media = useMemo(() => resolveHiddenMedia(activeUrl), [activeUrl]);
   const blockSocial = settings.blockSocialLinks !== false;
-
-  // Always keep every opened app hidden behind /api/view so raw URLs are never exposed
-  // in the browser bar, DOM, or iframe src (even during flaky network checks).
-  void syncMode;
-  const useProxy = true;
-
-  const isVideoLike =
-    !useProxy &&
-    (media.kind === 'video' ||
-      media.kind === 'hls' ||
-      media.kind === 'youtube' ||
-      media.kind === 'embed');
-  const isAudio = !useProxy && media.kind === 'audio';
-  const isImage = !useProxy && media.kind === 'image';
-  const usesNativeVideo =
-    !useProxy && (media.kind === 'video' || media.kind === 'hls');
 
   const serverParam =
     server?.id && app.servers?.some((s) => s.id === server.id)
       ? `&server=${encodeURIComponent(server.id)}`
       : '';
 
-  const baseSrc = useProxy
-    ? `/api/view?id=${encodeURIComponent(app.id)}${serverParam}${
-        reloadKey > 0 ? `&fresh=1&r=${reloadKey}` : ''
-      }`
-    : media.src;
+  const baseSrc = `/api/view?id=${encodeURIComponent(app.id)}${serverParam}${
+    reloadKey > 0 ? `&fresh=1&r=${reloadKey}` : ''
+  }`;
 
   const effectiveSrc = navOverrideSrc || baseSrc;
-
-  // Strict sandbox WITHOUT allow-popups or allow-top-navigation so embedded
-  // Telegram / WhatsApp / community links can NEVER escape or open external tabs.
-  const iframeSandbox = useProxy
-    ? 'allow-scripts allow-forms allow-presentation allow-downloads allow-modals'
-    : 'allow-scripts allow-same-origin allow-forms allow-presentation allow-storage-access-by-user-activation allow-downloads allow-modals';
 
   useEffect(() => {
     setNavOverrideSrc(null);
     viewerTokenRef.current = '';
   }, [app.id, server?.id, reloadKey]);
 
+  // Fetch viewer resolution via authenticated same-origin fetch() so AI Studio
+  // cookies are always sent (prevents 302 __cookie_check.html and frame-ancestors
+  // blocks, and eliminates double-sandbox stripping allow-same-origin).
   useEffect(() => {
+    let cancelled = false;
     setLoading(true);
-    setVideoError(false);
-    const timer = window.setTimeout(() => setLoading(false), 2600);
-    return () => window.clearTimeout(timer);
-  }, [reloadKey, effectiveSrc]);
+    setResolved(null);
+
+    const sep = effectiveSrc.includes('?') ? '&' : '?';
+    const url = `${effectiveSrc}${sep}format=json`;
+
+    const controller = new AbortController();
+    const fallbackTimer = window.setTimeout(() => {
+      if (!cancelled) setLoading(false);
+    }, 9000);
+
+    fetch(url, {
+      method: 'GET',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      signal: controller.signal,
+    })
+      .then(async (resp) => {
+        const ct = (resp.headers.get('content-type') || '').toLowerCase();
+        if (!resp.ok || !ct.includes('application/json')) {
+          // If server returned raw HTML (e.g. non-JSON fallback), still render safely in srcDoc
+          if (resp.ok && ct.includes('text/html')) {
+            const html = await resp.text();
+            if (!cancelled) {
+              setResolved({mode: 'card', html});
+              setLoading(false);
+            }
+            return;
+          }
+          if (!cancelled) {
+            setResolved({
+              mode: 'error',
+              title: 'Unable to Load',
+              message: 'Please tap Reload to retry opening this app.',
+            });
+            setLoading(false);
+          }
+          return;
+        }
+        const data = (await resp.json()) as ResolvedPayload;
+        if (cancelled) return;
+        if (data.mode === 'proxy' && data.viewerToken) {
+          viewerTokenRef.current = data.viewerToken;
+        }
+        setResolved(data);
+        if (data.mode === 'error' || data.mode === 'card') {
+          setLoading(false);
+        }
+      })
+      .catch((err) => {
+        if (cancelled || (err instanceof Error && err.name === 'AbortError')) return;
+        setResolved({
+          mode: 'error',
+          title: 'Connection Interrupted',
+          message: 'Please check your internet connection and tap Reload.',
+        });
+        setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(fallbackTimer);
+      controller.abort();
+    };
+  }, [effectiveSrc]);
 
   // Listen for blocked Telegram/WhatsApp signals + authenticated proxy fetch / nav bridges
   useEffect(() => {
@@ -127,7 +171,6 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
 
       if (
         data.type === 'ksl-navigate' &&
-        useProxy &&
         typeof data.url === 'string' &&
         /^https?:\/\//i.test(data.url)
       ) {
@@ -144,7 +187,6 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
 
       if (
         data.type === 'ksl-proxy-fetch' &&
-        useProxy &&
         data.reqId &&
         typeof data.url === 'string' &&
         /^https?:\/\//i.test(data.url)
@@ -196,46 +238,7 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
       window.removeEventListener('message', handleMessage);
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     };
-  }, [app.id, blockSocial, serverParam, useProxy]);
-
-  // Adaptive HLS.js playback for .m3u8 lecture streams
-  useEffect(() => {
-    if (useProxy || media.kind !== 'hls') return;
-    const videoEl = videoRef.current;
-    if (!videoEl) return;
-
-    let hls: Hls | null = null;
-    if (videoEl.canPlayType('application/vnd.apple.mpegurl')) {
-      videoEl.src = media.src;
-      void videoEl.play().catch(() => undefined);
-    } else if (Hls.isSupported()) {
-      hls = new Hls({
-        enableWorker: true,
-        lowLatencyMode: true,
-        maxBufferLength: 15,
-        startLevel: -1,
-      });
-      hls.loadSource(media.src);
-      hls.attachMedia(videoEl);
-      hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        setLoading(false);
-        void videoEl.play().catch(() => undefined);
-      });
-      hls.on(Hls.Events.ERROR, (_e, data) => {
-        if (data.fatal) {
-          setLoading(false);
-          setVideoError(true);
-          hls?.destroy();
-        }
-      });
-    } else {
-      videoEl.src = media.src;
-    }
-
-    return () => {
-      if (hls) hls.destroy();
-    };
-  }, [useProxy, media.kind, media.src, reloadKey]);
+  }, [app.id, blockSocial, serverParam]);
 
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
@@ -245,14 +248,26 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
     return () => window.removeEventListener('keydown', handleKey);
   }, [onClose]);
 
+  const isInner = resolved?.mode === 'inner';
+  const isError = resolved?.mode === 'error';
+
+  // Strict sandbox WITHOUT allow-popups or allow-top-navigation so no external
+  // Telegram / WhatsApp / community link can ever escape or hijack the browser bar.
+  // Inner trusted sites get allow-same-origin directly on their OWN real origin
+  // (no double-sandbox stripping it), while SPA proxy HTML runs strictly opaque.
+  const innerSandbox =
+    'allow-scripts allow-same-origin allow-forms allow-presentation allow-downloads allow-modals allow-storage-access-by-user-activation';
+  const opaqueSandbox =
+    'allow-scripts allow-forms allow-presentation allow-downloads allow-modals';
+
   return (
     <div
-      className="fixed inset-0 z-50 bg-[#f6f4ef] flex flex-col select-none"
+      className="fixed inset-0 z-50 bg-[#090806] flex flex-col select-none"
       role="dialog"
       aria-modal="true"
       aria-label={`${serverLabel} — ${app.name}`}
     >
-      {/* Minimal Clean Top Bar matching Video 2 (0:01–0:13) — Zero URLs Exposed */}
+      {/* Minimal Clean Top Bar — Zero URLs Exposed */}
       <header className="relative shrink-0 h-14 bg-[#fbfaf7] border-b border-slate-200/90 px-3 flex items-center justify-between gap-3">
         <button
           type="button"
@@ -267,33 +282,16 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
           {serverLabel} — {app.name.toUpperCase()}
         </h2>
 
-        <div className="flex items-center gap-1.5 shrink-0">
-          {isImage && (
-            <button
-              type="button"
-              onClick={() => setImgZoomed((z) => !z)}
-              aria-label={imgZoomed ? 'Zoom out' : 'Zoom in'}
-              className="w-10 h-10 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-800 flex items-center justify-center cursor-pointer"
-            >
-              {imgZoomed ? (
-                <ZoomOut className="w-4 h-4" />
-              ) : (
-                <ZoomIn className="w-4 h-4" />
-              )}
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => setReloadKey((k) => k + 1)}
-            aria-label="Reload page"
-            className="w-10 h-10 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-800 flex items-center justify-center cursor-pointer transition-colors"
-          >
-            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => setReloadKey((k) => k + 1)}
+          aria-label="Reload page"
+          className="w-10 h-10 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-800 flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+        >
+          <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+        </button>
 
-        {/* Slim red/amber loading bar */}
-        {loading && !videoError && (
+        {loading && !isError && (
           <div className="absolute bottom-0 left-0 right-0 h-[2.5px] bg-slate-200 overflow-hidden">
             <div className="h-full w-2/5 mx-auto bg-gradient-to-r from-rose-500 via-amber-500 to-rose-500 rounded-full animate-pulse" />
           </div>
@@ -301,100 +299,65 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
       </header>
 
       {/* Full-Screen Viewport */}
-      <div
-        className={`flex-1 relative ${
-          isImage ? 'overflow-auto bg-[#0b0a08]' : 'overflow-hidden'
-        } ${isVideoLike || isAudio ? 'bg-[#090806]' : isImage ? '' : 'bg-white'}`}
-      >
-        {isImage ? (
-          <div className="min-h-full w-full flex items-center justify-center p-2 sm:p-4">
-            <img
-              key={reloadKey}
-              src={media.src}
-              alt={app.name}
-              referrerPolicy="no-referrer"
-              onLoad={() => setLoading(false)}
-              onError={() => {
-                setLoading(false);
-                setVideoError(true);
-              }}
-              onClick={() => setImgZoomed((z) => !z)}
-              className={`rounded-lg transition-all cursor-zoom-in ${
-                imgZoomed
-                  ? 'max-w-none w-[180%] sm:w-[150%] cursor-zoom-out'
-                  : 'max-w-full max-h-full object-contain'
-              }`}
-            />
-          </div>
-        ) : isAudio ? (
-          <div className="w-full h-full flex flex-col items-center justify-center gap-4 px-6 text-center bg-[#090806] text-white">
-            <h3 className="font-display text-lg font-extrabold uppercase">
-              {app.name}
-            </h3>
-            <audio
-              key={reloadKey}
-              src={media.src}
-              controls
-              autoPlay
-              controlsList="nodownload"
-              onCanPlay={() => setLoading(false)}
-              onError={() => {
-                setLoading(false);
-                setVideoError(true);
-              }}
-              className="w-full max-w-md"
-            />
-          </div>
-        ) : usesNativeVideo ? (
-          videoError ? (
-            <div className="w-full h-full flex flex-col items-center justify-center gap-3 px-6 text-center bg-[#090806] text-white">
-              <p className="text-sm font-semibold text-amber-100">
-                Video could not load inside the player.
+      <div className="flex-1 relative overflow-hidden bg-white">
+        {isError ? (
+          <div className="w-full h-full bg-[#090806] flex items-center justify-center p-6 text-center">
+            <div className="max-w-sm w-full rounded-3xl bg-[#14120e] border border-amber-400/35 p-6 space-y-3">
+              <AlertCircle className="w-9 h-9 text-amber-400 mx-auto" />
+              <h3 className="font-display text-lg font-extrabold text-amber-200">
+                {resolved.title || 'Unable to Open'}
+              </h3>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                {resolved.message || 'Please tap Reload to retry.'}
               </p>
               <button
                 type="button"
                 onClick={() => setReloadKey((k) => k + 1)}
-                className="min-h-[42px] px-5 rounded-full bg-amber-500 text-slate-950 font-display text-xs font-extrabold uppercase flex items-center gap-1.5 cursor-pointer"
+                className="min-h-[42px] px-5 rounded-full bg-gradient-to-r from-amber-300 to-orange-500 text-slate-950 font-display text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
-                Retry Video
+                Reload
               </button>
             </div>
-          ) : (
-            <video
-              key={reloadKey}
-              ref={videoRef}
-              src={media.kind === 'video' ? media.src : undefined}
-              controls
-              autoPlay
-              playsInline
-              controlsList="nodownload"
-              onLoadedData={() => setLoading(false)}
-              onCanPlay={() => setLoading(false)}
-              onError={() => {
-                setLoading(false);
-                setVideoError(true);
-              }}
-              className="w-full h-full object-contain bg-black"
-            />
-          )
-        ) : (
+          </div>
+        ) : !resolved ? (
+          <div className="w-full h-full bg-[#090806] flex flex-col items-center justify-center gap-3 text-amber-200">
+            <RefreshCw className="w-7 h-7 animate-spin text-amber-400" />
+            <p className="text-xs font-bold tracking-wide text-slate-300">
+              Opening {app.name}...
+            </p>
+          </div>
+        ) : isInner ? (
           <iframe
             ref={iframeRef}
-            key={`${reloadKey}-${effectiveSrc}`}
-            src={effectiveSrc}
+            key={`inner-${reloadKey}-${resolved.innerUrl}`}
+            src={resolved.innerUrl}
             title={app.name}
             loading="eager"
             onLoad={() => setLoading(false)}
-            className="w-full h-full border-0"
-            sandbox={iframeSandbox}
+            className="w-full h-full border-0 bg-white"
+            sandbox={innerSandbox}
             allow="autoplay; fullscreen; picture-in-picture; encrypted-media; clipboard-write; microphone; camera; web-share; storage-access"
             allowFullScreen
-            referrerPolicy={useProxy ? 'no-referrer' : media.referrerPolicy}
+            referrerPolicy={resolved.referrerPolicy || 'no-referrer'}
+          />
+        ) : (
+          <iframe
+            ref={iframeRef}
+            key={`doc-${reloadKey}-${effectiveSrc}`}
+            srcDoc={resolved.html}
+            title={app.name}
+            loading="eager"
+            onLoad={() => setLoading(false)}
+            className="w-full h-full border-0 bg-white"
+            sandbox={opaqueSandbox}
+            allow="autoplay; fullscreen; picture-in-picture; encrypted-media; clipboard-write; microphone; camera; web-share"
+            allowFullScreen
+            referrerPolicy="no-referrer"
           />
         )}
 
-        {/* Blocked Telegram / WhatsApp Toast matching Video 2 (0:04–0:09) */}
+        {/* Blocked Telegram / WhatsApp Toast */}
         {blockedToast && (
           <div
             role="status"

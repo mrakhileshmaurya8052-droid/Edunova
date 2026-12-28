@@ -269,6 +269,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [selectedSubIds, setSelectedSubIds] = useState<string[]>([]);
   const [selectedAppIds, setSelectedAppIds] = useState<string[]>([]);
   const [bulkCategory, setBulkCategory] = useState<StoreCategory>('Apps');
+  const [detectingMode, setDetectingMode] = useState(false);
+  const [detectedMode, setDetectedMode] = useState<{
+    ok: boolean;
+    mode: string;
+    latencyMs: number;
+    recommendedLabel: string;
+    error?: string;
+  } | null>(null);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1642,10 +1650,52 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     </select>
                   </label>
 
-                  <label className="block">
-                    <span className="block text-[10px] font-extrabold uppercase tracking-wider text-amber-300/85 mb-1">
-                      Viewer Mode
-                    </span>
+                  <div className="block">
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <span className="block text-[10px] font-extrabold uppercase tracking-wider text-amber-300/85">
+                        Viewer Mode
+                      </span>
+                      <button
+                        type="button"
+                        disabled={detectingMode}
+                        onClick={() => {
+                          const targetUrl =
+                            appForm.servers?.[0]?.url?.trim() || appForm.url.trim();
+                          if (!targetUrl) {
+                            showToast('Pehle server URL enter karein.');
+                            return;
+                          }
+                          setDetectingMode(true);
+                          setDetectedMode(null);
+                          void postCloudAction({action: 'detectMode', url: targetUrl}).then(
+                            (res) => {
+                              setDetectingMode(false);
+                              if (res.modeResult) {
+                                setDetectedMode({
+                                  ok: res.modeResult.ok,
+                                  mode: res.modeResult.mode,
+                                  latencyMs: res.modeResult.latencyMs,
+                                  recommendedLabel: res.modeResult.recommendedLabel,
+                                  error: res.modeResult.error,
+                                });
+                                setAppForm((f) => ({
+                                  ...f,
+                                  viewerMode: 'proxy',
+                                  useProxy: true,
+                                }));
+                                showToast(res.modeResult.recommendedLabel);
+                              } else {
+                                showToast(res.error || 'Auto-detect failed');
+                              }
+                            }
+                          );
+                        }}
+                        className="px-2 py-0.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-[10px] font-extrabold text-amber-200 flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                      >
+                        <Activity className={`w-3 h-3 ${detectingMode ? 'animate-pulse' : ''}`} />
+                        {detectingMode ? 'Checking...' : 'Auto-Detect'}
+                      </button>
+                    </div>
                     <select
                       value={appForm.viewerMode || 'proxy'}
                       onChange={(e) =>
@@ -1656,12 +1706,26 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       }
                       className="w-full min-h-[42px] rounded-xl bg-black/60 border border-white/15 px-3 text-xs font-bold text-white outline-none"
                     >
-                      <option value="proxy">Auto Hidden (All Links — Recommended)</option>
+                      <option value="proxy">Auto Smart Hidden (Recommended for All Links)</option>
                       <option value="video">Video / Stream (Auto Hidden)</option>
                       <option value="pdf">PDF Reader (Auto Hidden)</option>
                       <option value="direct">Website (Auto Hidden)</option>
                     </select>
-                  </label>
+                    {detectedMode && (
+                      <p
+                        className={`mt-1.5 text-[10px] font-extrabold px-2.5 py-1 rounded-lg inline-flex items-center gap-1.5 ${
+                          detectedMode.ok
+                            ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/35'
+                            : 'bg-rose-500/20 text-rose-200 border border-rose-400/35'
+                        }`}
+                      >
+                        <span>
+                          {detectedMode.recommendedLabel} • {detectedMode.mode} ({detectedMode.latencyMs}ms)
+                          {detectedMode.error ? ` — ${detectedMode.error}` : ''}
+                        </span>
+                      </p>
+                    )}
+                  </div>
 
                   <label className="block">
                     <span className="block text-[10px] font-extrabold uppercase tracking-wider text-amber-300/85 mb-1">

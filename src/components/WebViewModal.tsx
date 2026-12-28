@@ -63,11 +63,8 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
     viewerTokenRef.current = '';
   }, [app.id, server?.id, reloadKey]);
 
-  const activeUrl = server?.url?.trim() || app.url?.trim() || '';
-
-  // Fetch viewer resolution via authenticated same-origin fetch() with X-KSL-Viewer
-  // header so AI Studio cookies are sent, false 403s are prevented, and double-sandbox
-  // never strips allow-same-origin from trusted websites.
+  // Fetch viewer resolution strictly via authenticated same-origin /api/view
+  // so every link stays hidden on the server and never falls back to a raw local URL.
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
@@ -80,17 +77,6 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
     const fallbackTimer = window.setTimeout(() => {
       if (!cancelled) setLoading(false);
     }, 10000);
-
-    const tryLocalFallback = (): boolean => {
-      if (!activeUrl || !/^https?:\/\//i.test(activeUrl)) return false;
-      setResolved({
-        mode: 'inner',
-        innerUrl: activeUrl,
-        referrerPolicy: 'no-referrer',
-        kind: 'site',
-      });
-      return true;
-    };
 
     const loadViewer = async (attempt: number) => {
       try {
@@ -109,7 +95,6 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
             return;
           }
           if (cancelled) return;
-          if (tryLocalFallback()) return;
           setResolved({
             mode: 'error',
             title: 'Unable to Load',
@@ -136,7 +121,6 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
           const html = await resp.text();
           if (cancelled) return;
           if (html.includes('__cookie_check') || html.includes('_aistudio-iframe.js')) {
-            if (tryLocalFallback()) return;
             setResolved({
               mode: 'error',
               title: 'Session Refresh Needed',
@@ -152,7 +136,6 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
         }
 
         if (cancelled) return;
-        if (tryLocalFallback()) return;
         setResolved({
           mode: 'error',
           title: 'Unable to Load',
@@ -165,7 +148,6 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
           await loadViewer(1);
           return;
         }
-        if (tryLocalFallback()) return;
         setResolved({
           mode: 'error',
           title: 'Connection Interrupted',
@@ -182,7 +164,7 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
       window.clearTimeout(fallbackTimer);
       controller.abort();
     };
-  }, [activeUrl, effectiveSrc]);
+  }, [effectiveSrc]);
 
   // Listen for blocked Telegram/WhatsApp signals + authenticated proxy fetch / nav bridges
   useEffect(() => {

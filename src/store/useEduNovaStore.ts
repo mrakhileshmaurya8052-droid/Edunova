@@ -23,13 +23,13 @@ import {deleteCookie, getCookie, setCookie} from '../utils/cookies';
 import {getDeviceProfile} from '../utils/deviceLock';
 import {normalizePhoneDigits} from '../utils/image';
 
-const STORAGE_KEY = 'ksl_portal_state_v3';
+const LEGACY_STATE_KEY = 'ksl_portal_state_v3';
 const SESSION_KEY = 'ksl_portal_session_v3';
 const COOKIE_ACCESS_KEY = 'ksl_access_v3';
 const COOKIE_SUBMISSION_KEY = 'ksl_sub_id_v3';
 const SYNC_CHANNEL = 'ksl_sync_v3';
 
-export type SyncMode = 'checking' | 'cloud' | 'local';
+export type SyncMode = 'checking' | 'cloud';
 
 export interface SessionState {
   accessUnlocked: boolean;
@@ -124,10 +124,9 @@ function mergeState(raw?: Partial<EduNovaState> | null): EduNovaState {
     mergedSettings.blockSocialLinks = true;
   }
 
-  const apps =
-    Array.isArray(raw.apps) && raw.apps.length > 0
-      ? raw.apps.map((a, i) => normalizeAppItem(a, i))
-      : DEFAULT_APPS;
+  const apps = Array.isArray(raw.apps)
+    ? raw.apps.map((a, i) => normalizeAppItem(a, i))
+    : [];
 
   return {
     settings: mergedSettings,
@@ -144,13 +143,11 @@ function mergeState(raw?: Partial<EduNovaState> | null): EduNovaState {
   };
 }
 
-function loadState(): EduNovaState {
+function clearLegacyLocalState(): void {
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return DEFAULT_STATE;
-    return mergeState(JSON.parse(raw) as Partial<EduNovaState>);
+    window.localStorage.removeItem(LEGACY_STATE_KEY);
   } catch {
-    return DEFAULT_STATE;
+    // Ignore storage errors
   }
 }
 
@@ -222,7 +219,10 @@ function computeLocalActiveMembers(submissions: PaymentSubmission[]): number {
 }
 
 export function useEduNovaStore() {
-  const [state, setState] = useState<EduNovaState>(() => loadState());
+  const [state, setState] = useState<EduNovaState>(() => {
+    clearLegacyLocalState();
+    return DEFAULT_STATE;
+  });
   const [session, setSession] = useState<SessionState>(() => loadSession());
   const [storageWarning, setStorageWarning] = useState<string | null>(null);
   const [syncMode, setSyncMode] = useState<SyncMode>('checking');
@@ -235,14 +235,9 @@ export function useEduNovaStore() {
   const applyLocalState = useCallback((next: EduNovaState, broadcast = false) => {
     stateRef.current = next;
     setState(next);
-    const ok = safeWrite(STORAGE_KEY, next);
-    setStorageWarning(
-      ok
-        ? null
-        : 'Browser storage is nearly full. Delete old screenshots or upload smaller images.'
-    );
+    setStorageWarning(null);
     if (broadcast) broadcastChange();
-    return ok;
+    return true;
   }, []);
 
   const commitState = useCallback(
@@ -267,15 +262,14 @@ export function useEduNovaStore() {
   );
 
   const syncFromCloud = useCallback(async (): Promise<EduNovaState> => {
-    const localSnapshot = loadState();
-    const resp = await fetchCloudState();
+    let resp = await fetchCloudState();
     if (!resp.configured) {
-      setSyncMode('local');
-      setSyncError(resp.error || 'Unavailable');
-      setState(localSnapshot);
-      setCloudActiveMembers(null);
-      setLastSyncedAt(new Date().toISOString());
-      return localSnapshot;
+      resp = await fetchCloudState();
+    }
+    if (!resp.configured) {
+      setSyncMode('checking');
+      setSyncError(resp.error || 'Reconnecting to server');
+      return stateRef.current;
     }
 
     setSyncMode('cloud');
@@ -293,7 +287,7 @@ export function useEduNovaStore() {
 
     const seeded = await postCloudAction({
       action: 'replaceAll',
-      state: localSnapshot,
+      state: DEFAULT_STATE,
     });
     if (typeof seeded.activeMembers === 'number') {
       setCloudActiveMembers(seeded.activeMembers);
@@ -303,7 +297,7 @@ export function useEduNovaStore() {
       applyLocalState(merged, false);
       return merged;
     }
-    return localSnapshot;
+    return stateRef.current;
   }, [applyLocalState]);
 
   // Real-time cloud sync & active member presence heartbeat
@@ -341,7 +335,6 @@ export function useEduNovaStore() {
 
   useEffect(() => {
     const handleStorage = (e: StorageEvent) => {
-      if (e.key === STORAGE_KEY) setState(loadState());
       if (e.key === SESSION_KEY) setSession(loadSession());
     };
     window.addEventListener('storage', handleStorage);
@@ -351,8 +344,8 @@ export function useEduNovaStore() {
       try {
         channel = new BroadcastChannel(SYNC_CHANNEL);
         channel.onmessage = () => {
-          setState(loadState());
           setSession(loadSession());
+          void syncFromCloud();
         };
       } catch {
         channel = null;
@@ -363,7 +356,7 @@ export function useEduNovaStore() {
       window.removeEventListener('storage', handleStorage);
       if (channel) channel.close();
     };
-  }, []);
+  }, [syncFromCloud]);
 
   const refreshFromStorage = useCallback(async () => {
     setSession(loadSession());
@@ -395,8 +388,7 @@ export function useEduNovaStore() {
         }
         return null;
       }
-      const list = loadState().submissions;
-      return list.find((s) => normalizePhoneDigits(s.phone) === digits) ?? null;
+      return null;
     },
     [commitState]
   );

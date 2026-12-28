@@ -87,7 +87,9 @@ export type CloudAction =
   | {action: 'replaceAll'; state: EduNovaState};
 
 function buildHeaders(includeJson = false): Record<string, string> {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = {
+    'X-KSL-Client': '1',
+  };
   if (includeJson) headers['Content-Type'] = 'application/json';
   if (adminBearerToken) {
     headers.Authorization = `Bearer ${adminBearerToken}`;

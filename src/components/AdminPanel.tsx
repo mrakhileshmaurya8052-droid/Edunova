@@ -700,7 +700,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               <p className="text-[10px] text-emerald-400 font-bold flex items-center gap-1.5">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 inline-block animate-pulse" />
                 <span>
-                  {activeMembers} Live • {syncMode === 'cloud' ? 'Cloud Synced' : 'Local Mode'}
+                  {activeMembers} Live • {syncMode === 'cloud' ? 'Cloud Live' : 'Connecting...'}
                 </span>
               </p>
             </div>
@@ -766,17 +766,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
       {/* Main Content */}
       <main className="flex-1 w-full max-w-6xl mx-auto px-3 sm:px-5 py-5 space-y-5 pb-20">
-        {syncMode === 'local' && (
-          <div className="rounded-2xl bg-amber-950/70 border border-amber-400/50 px-4 py-3 flex flex-wrap items-center justify-between gap-2">
-            <p className="text-xs font-bold text-amber-100">
-              Backend proxy offline (Local Mode{syncError ? ` — ${syncError}` : ''}). Hidden link viewer needs the live server (`node server.ts`) or `KV_REST_API_URL` configured on hosting.
+        {syncError && (
+          <div className="rounded-2xl bg-rose-950/70 border border-rose-400/50 px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs font-bold text-rose-100">
+              Sync issue: {syncError}. Please refresh or sign in again so all app links save to the server.
             </p>
             <button
               type="button"
               onClick={() => void handleForceSync()}
-              className="px-3 py-1.5 rounded-full bg-amber-400 text-slate-950 text-[11px] font-extrabold cursor-pointer"
+              className="px-3 py-1.5 rounded-full bg-rose-400 text-slate-950 text-[11px] font-extrabold cursor-pointer"
             >
-              Retry Sync
+              Retry
             </button>
           </div>
         )}
@@ -2688,7 +2688,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               <p className="text-[11px] text-slate-400">
                 Last Synced:{' '}
                 {lastSyncedAt ? formatShortDate(lastSyncedAt) : 'Just now'} • Mode:{' '}
-                {syncMode === 'cloud' ? 'Cloud Sync' : 'Local Browser'}
+                {syncMode === 'cloud' ? 'Cloud Live' : 'Connecting...'}
               </p>
             </div>
 

@@ -389,10 +389,12 @@ export const AppStoreView: React.FC<AppStoreViewProps> = ({
         {visibleSections.length === 0 ? (
           <div className="rounded-[22px] bg-[#14110c] border border-white/10 py-14 px-5 text-center">
             <p className="font-display text-base font-bold text-slate-200">
-              No items found
+              {apps.length === 0 ? 'New apps coming soon' : 'No items found'}
             </p>
             <p className="text-xs text-slate-400 mt-1">
-              Try clearing your search or selecting another category.
+              {apps.length === 0
+                ? 'Apps added from the Admin Panel will appear here automatically.'
+                : 'Try clearing your search or selecting another category.'}
             </p>
           </div>
         ) : (

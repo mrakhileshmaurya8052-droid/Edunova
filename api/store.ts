@@ -15,9 +15,107 @@ const PRESENCE_KEY = 'ksl_active_presence_v1';
 const ACTIVE_WINDOW_MS = 3 * 60 * 1000;
 const TOKEN_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
 
-// Session signing key: reads process.env.SESSION_SECRET with in-memory random fallback
-const RUNTIME_SIGNING_SECRET =
-  process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+// Session signing key: uses SESSION_SECRET, KV token derivative, or persisted server-only secret
+const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
+const SECRET_KV_KEY = 'ksl_server_secret_v1';
+let cachedSigningSecret = '';
+
+function getStaticSigningSecret(): string {
+  if (process.env.SESSION_SECRET) return process.env.SESSION_SECRET.trim();
+  const kvToken =
+    process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '';
+  if (kvToken) {
+    return crypto
+      .createHash('sha256')
+      .update(`ksl-admin-secret-v1:${kvToken}`)
+      .digest('hex');
+  }
+  return '';
+}
+
+async function getSigningSecret(
+  config: {url: string; token: string} | null
+): Promise<string> {
+  if (cachedSigningSecret) return cachedSigningSecret;
+  const staticSecret = getStaticSigningSecret();
+  if (staticSecret) {
+    cachedSigningSecret = staticSecret;
+    return cachedSigningSecret;
+  }
+  if (config) {
+    try {
+      const existing = await redisCommand(config, ['GET', SECRET_KV_KEY]);
+      if (typeof existing.result === 'string' && existing.result.length >= 32) {
+        cachedSigningSecret = existing.result;
+        return cachedSigningSecret;
+      }
+      const generated = crypto.randomBytes(32).toString('hex');
+      await redisCommand(config, ['SET', SECRET_KV_KEY, generated]);
+      cachedSigningSecret = generated;
+      return cachedSigningSecret;
+    } catch {
+      // Fallback to in-memory random secret if KV write fails
+    }
+  }
+  cachedSigningSecret = EPHEMERAL_FALLBACK_SECRET;
+  return cachedSigningSecret;
+}
+
+function invalidateViewCache() {
+  try {
+    (
+      globalThis as unknown as {__KSL_VIEW_CACHE_INVALIDATE__?: () => void}
+    ).__KSL_VIEW_CACHE_INVALIDATE__?.();
+  } catch {
+    // Ignore cache invalidation errors
+  }
+}
+
+function normalizeServerUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (/^(javascript|data|vbscript|file):/i.test(trimmed)) return '';
+  return /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+}
+
+function normalizeAppRecord(app: Record<string, unknown>): Record<string, unknown> {
+  const rawServers = Array.isArray(app.servers) ? app.servers : [];
+  const servers = rawServers
+    .map((srv, idx) => {
+      const s = (srv ?? {}) as Record<string, unknown>;
+      const url = normalizeServerUrl(s.url);
+      return {
+        ...s,
+        id:
+          typeof s.id === 'string' && s.id.trim()
+            ? s.id.trim()
+            : `srv-${idx + 1}`,
+        label:
+          typeof s.label === 'string' && s.label.trim()
+            ? s.label.trim()
+            : `Server ${idx + 1}`,
+        url,
+      };
+    })
+    .filter((s) => s.url.length > 0);
+  const directUrl = normalizeServerUrl(app.url);
+  const primaryUrl = servers[0]?.url || directUrl;
+  const finalServers =
+    servers.length > 0
+      ? servers
+      : primaryUrl
+        ? [{id: 'srv-1', label: 'Server', url: primaryUrl}]
+        : [];
+  return {
+    ...app,
+    url: primaryUrl,
+    servers: finalServers,
+    openType: 'webview',
+    viewerMode: 'proxy',
+    useProxy: true,
+  };
+}
 
 interface ReqLike {
   method?: string;
@@ -247,10 +345,35 @@ function getExpectedOriginHost(req: ReqLike): string {
     .toLowerCase();
 }
 
+function isTrustedPreviewHost(host: string): boolean {
+  const h = host.toLowerCase();
+  return (
+    h === 'aistudio.google.com' ||
+    h === 'makersuite.google.com' ||
+    h === 'aistudio.corp.google.com' ||
+    h.endsWith('.run.app') ||
+    h.startsWith('localhost') ||
+    h.startsWith('127.0.0.1')
+  );
+}
+
 function isSameOriginAllowed(req: ReqLike): boolean {
+  // Custom header sent by our app client — cross-site <iframe>/<img>/<form> hotlinks cannot set this
+  if (headerValue(req, 'x-ksl-client') === '1') {
+    return true;
+  }
   const secFetchSite = headerValue(req, 'sec-fetch-site').toLowerCase();
   if (secFetchSite === 'same-origin' || secFetchSite === 'same-site') {
     return true;
+  }
+  const referer = headerValue(req, 'referer');
+  if (referer) {
+    try {
+      const refHost = new URL(referer).host.toLowerCase();
+      if (isTrustedPreviewHost(refHost)) return true;
+    } catch {
+      // Ignore invalid referer
+    }
   }
   if (secFetchSite === 'cross-site') {
     return false;
@@ -299,24 +422,24 @@ function setSecurityHeaders(req: ReqLike, res: ResLike) {
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, Authorization, X-Requested-With'
+    'Content-Type, Authorization, X-Requested-With, X-KSL-Client'
   );
 }
 
-function signAdminToken(): string {
+function signAdminToken(secret: string): string {
   const exp = Date.now() + TOKEN_TTL_MS;
   const nonce = crypto.randomBytes(12).toString('hex');
   const payload = Buffer.from(JSON.stringify({role: 'admin', exp, nonce})).toString(
     'base64url'
   );
   const sig = crypto
-    .createHmac('sha256', RUNTIME_SIGNING_SECRET)
+    .createHmac('sha256', secret)
     .update(payload)
     .digest('base64url');
   return `${payload}.${sig}`;
 }
 
-function verifyAdminToken(req: ReqLike): boolean {
+function verifyAdminToken(req: ReqLike, secret: string): boolean {
   const auth = headerValue(req, 'authorization');
   if (!auth.toLowerCase().startsWith('bearer ')) return false;
   const token = auth.slice(7).trim();
@@ -327,7 +450,7 @@ function verifyAdminToken(req: ReqLike): boolean {
   if (!payload || !sig) return false;
 
   const expectedSig = crypto
-    .createHmac('sha256', RUNTIME_SIGNING_SECRET)
+    .createHmac('sha256', secret)
     .update(payload)
     .digest('base64url');
 
@@ -554,7 +677,8 @@ export default async function handler(req: ReqLike, res: ResLike) {
     return;
   }
 
-  const isAdmin = verifyAdminToken(req);
+  const signingSecret = await getSigningSecret(config);
+  const isAdmin = verifyAdminToken(req, signingSecret);
 
   try {
     if (req.method === 'GET') {
@@ -609,7 +733,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
           res.status(401).json({configured: true, error: 'Invalid admin passcode'});
           return;
         }
-        const token = signAdminToken();
+        const token = signAdminToken(signingSecret);
         if (existing) {
           const updated: StoredState = {
             ...existing,
@@ -941,17 +1065,22 @@ export default async function handler(req: ReqLike, res: ResLike) {
         }
         case 'updateApp': {
           if (body.id && body.app) {
+            const appPatch = body.app;
             const targetApp = existing.apps.find((a) => a.id === body.id);
             next = {
               ...existing,
-              apps: existing.apps.map((a) =>
-                a.id === body.id ? {...a, ...body.app} : a
-              ),
+              apps: existing.apps.map((a) => {
+                if (a.id !== body.id) return a;
+                const merged = {...a, ...appPatch} as Record<string, unknown>;
+                const touchesUrl =
+                  'url' in appPatch || 'servers' in appPatch;
+                return touchesUrl ? normalizeAppRecord(merged) : merged;
+              }),
               auditLogs: appendAudit(existing, {
                 action: 'App Updated',
                 category: 'apps',
-                target: String((body.app as Record<string, unknown>).name || targetApp?.name || body.id),
-                detail: `Fields: ${Object.keys(body.app).slice(0, 5).join(', ')}`,
+                target: String((appPatch as Record<string, unknown>).name || targetApp?.name || body.id),
+                detail: `Fields: ${Object.keys(appPatch).slice(0, 5).join(', ')}`,
               }),
             };
           }
@@ -959,18 +1088,19 @@ export default async function handler(req: ReqLike, res: ResLike) {
         }
         case 'addApp': {
           if (body.app) {
-            const appId = body.app.id;
+            const normalizedApp = normalizeAppRecord(body.app);
+            const appId = normalizedApp.id;
             const filteredApps = appId
               ? existing.apps.filter((a) => a.id !== appId)
               : existing.apps;
             next = {
               ...existing,
-              apps: [...filteredApps, body.app],
+              apps: [...filteredApps, normalizedApp],
               auditLogs: appendAudit(existing, {
                 action: 'App Added',
                 category: 'apps',
-                target: String((body.app as Record<string, unknown>).name || appId || 'New App'),
-                detail: String((body.app as Record<string, unknown>).category || 'Apps'),
+                target: String(normalizedApp.name || appId || 'New App'),
+                detail: String(normalizedApp.category || 'Apps'),
               }),
             };
           }
@@ -1205,6 +1335,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
       }
 
       await redisSet(config, STATE_KEY, next);
+      invalidateViewCache();
       const activeMembers = await getActiveMembersCount(config, next).catch(() =>
         next.submissions.filter((s) => s.status === 'approved' && !s.blocked).length
       );

@@ -19,7 +19,6 @@
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import net from 'node:net';
-import {DEFAULT_APPS} from '../src/data/defaults.ts';
 
 const STATE_KEY = 'edunova_cloud_state_v1';
 const MAX_REDIRECTS = 3;
@@ -43,6 +42,11 @@ interface CachedLookup {
 }
 
 let appsCache: CachedLookup | null = null;
+(
+  globalThis as unknown as {__KSL_VIEW_CACHE_INVALIDATE__?: () => void}
+).__KSL_VIEW_CACHE_INVALIDATE__ = () => {
+  appsCache = null;
+};
 const dnsCache = new Map<string, {safe: boolean; expiresAt: number}>();
 const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
 
@@ -138,16 +142,6 @@ function isSameOriginViewerRequest(req: ReqLike): boolean {
   }
 }
 
-function lookupDefaultAppUrl(appId: string, serverId: string): string | null {
-  const match = DEFAULT_APPS.find((a) => a.id === appId);
-  if (!match) return null;
-  if (serverId && Array.isArray(match.servers)) {
-    const srv = match.servers.find((s) => s.id === serverId);
-    if (srv?.url?.trim()) return srv.url.trim();
-  }
-  return match.url?.trim() || match.servers?.[0]?.url?.trim() || null;
-}
-
 function getViewerTokenSecret(): string {
   const base =
     process.env.SESSION_SECRET ||
@@ -236,7 +230,7 @@ function applySubRequestCors(req: ReqLike, res: ResLike) {
     res.setHeader('Vary', 'Origin');
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, HEAD, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, X-KSL-Viewer');
 }
 
 function verifyViewerTokenOrigin(
@@ -385,9 +379,7 @@ async function lookupTarget(
   const urlMap = new Map<string, string>();
   for (const app of apps) {
     if (app && typeof app.id === 'string') {
-      if (typeof app.url === 'string' && app.url.trim()) {
-        urlMap.set(app.id, app.url.trim());
-      }
+      let firstServerUrl = '';
       if (Array.isArray(app.servers)) {
         for (const srv of app.servers) {
           if (
@@ -396,9 +388,16 @@ async function lookupTarget(
             typeof srv.url === 'string' &&
             srv.url.trim()
           ) {
-            urlMap.set(`${app.id}::${srv.id}`, srv.url.trim());
+            const trimmedSrv = srv.url.trim();
+            if (!firstServerUrl) firstServerUrl = trimmedSrv;
+            urlMap.set(`${app.id}::${srv.id}`, trimmedSrv);
           }
         }
+      }
+      if (typeof app.url === 'string' && app.url.trim()) {
+        urlMap.set(app.id, app.url.trim());
+      } else if (firstServerUrl) {
+        urlMap.set(app.id, firstServerUrl);
       }
     }
   }
@@ -582,17 +581,33 @@ async function resolveNestedPortalAppUrl(targetUrl: URL): Promise<string | null>
     const data = (await resp.json()) as {
       app?: {
         app_url?: string | null;
+        app_url_2?: string | null;
+        app_url_3?: string | null;
+        app_url_4?: string | null;
         open_in_new_tab?: boolean;
         maintenance_mode?: boolean;
       };
     };
     const appObj = data?.app;
     if (!appObj || appObj.maintenance_mode) return null;
-    const nested = typeof appObj.app_url === 'string' ? appObj.app_url.trim() : '';
-    if (!nested || !/^https?:\/\//i.test(nested)) return null;
-    const nestedParsed = await assertSafePublicUrl(nested);
-    if (nestedParsed.origin === targetUrl.origin) return null;
-    return nestedParsed.toString();
+    const candidates = [
+      appObj.app_url,
+      appObj.app_url_2,
+      appObj.app_url_3,
+      appObj.app_url_4,
+    ];
+    for (const raw of candidates) {
+      const nested = typeof raw === 'string' ? raw.trim() : '';
+      if (!nested || !/^https?:\/\//i.test(nested)) continue;
+      try {
+        const nestedParsed = await assertSafePublicUrl(nested);
+        if (nestedParsed.origin === targetUrl.origin) continue;
+        return nestedParsed.toString();
+      } catch {
+        continue;
+      }
+    }
+    return null;
   } catch {
     return null;
   } finally {
@@ -1577,6 +1592,22 @@ function injectBaseTag(
     .replace(/<meta[^>]+http-equiv=["']?content-security-policy["']?[^>]*>/gi, '')
     .replace(/<meta[^>]+http-equiv=["']?x-frame-options["']?[^>]*>/gi, '');
 
+  // Strip crossorigin/integrity from classic (non-module) scripts and stylesheets
+  // so CDN assets load cleanly in no-cors mode inside opaque srcDoc iframes.
+  cleaned = cleaned.replace(/<script\b[^>]*>/gi, (tag) => {
+    if (/\btype=["']?module["']?/i.test(tag)) return tag;
+    if (!/\bsrc=/i.test(tag)) return tag;
+    return tag
+      .replace(/\s+crossorigin(?:=(["'])[^"']*\1|=\S+)?/gi, '')
+      .replace(/\s+integrity=(["'])[^"']*\1/gi, '');
+  });
+  cleaned = cleaned.replace(/<link\b[^>]*>/gi, (tag) => {
+    if (!/\brel=["']?stylesheet["']?/i.test(tag)) return tag;
+    return tag
+      .replace(/\s+crossorigin(?:=(["'])[^"']*\1|=\S+)?/gi, '')
+      .replace(/\s+integrity=(["'])[^"']*\1/gi, '');
+  });
+
   // Keep <script src="..."> loading straight from the target's fast CDN via <base href>
   // so opaque sandboxed iframes never hit cookie-gated proxy auth redirects (302 __cookie_check.html).
   // SPA API calls & internal routes use the inlined postMessage bridge instead.
@@ -1779,8 +1810,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
   }
 
   const config = getRedisConfig();
-  const fallbackDefaultUrl = lookupDefaultAppUrl(appId, serverId);
-  if (!config && !fallbackDefaultUrl) {
+  if (!config) {
     if (checkOnly) {
       res.status(200).json({available: false, reason: 'store_not_configured'});
       return;
@@ -1800,10 +1830,8 @@ export default async function handler(req: ReqLike, res: ResLike) {
   }
 
   try {
-    const lookedUp = config
-      ? await lookupTarget(config, appId, serverId, fresh)
-      : {url: null, blockSocialLinks: true, securityShieldEnabled: true};
-    const registeredUrl = lookedUp.url || fallbackDefaultUrl;
+    const lookedUp = await lookupTarget(config, appId, serverId, fresh);
+    const registeredUrl = lookedUp.url;
     const blockSocialLinks = lookedUp.blockSocialLinks;
     const securityShieldEnabled = lookedUp.securityShieldEnabled;
     if (!registeredUrl) {

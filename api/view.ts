@@ -47,6 +47,7 @@ const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
 
 interface ReqLike {
   method?: string;
+  body?: unknown;
   query?: Record<string, string | string[] | undefined>;
   headers?: Record<string, string | string[] | undefined>;
   url?: string;
@@ -156,17 +157,78 @@ function createViewerToken(
   return `${payload}.${sig}`;
 }
 
-function verifyViewerToken(
+function getProxyOrigin(req: ReqLike): string {
+  const referer = headerValue(req, 'referer');
+  const originHdr = headerValue(req, 'origin');
+  const rawHost = (
+    headerValue(req, 'x-forwarded-host') || headerValue(req, 'host')
+  )
+    .split(',')[0]
+    .trim();
+  const forwarded = headerValue(req, 'forwarded');
+  const fwdHostMatch = forwarded.match(/host=([^;,\s"]+)/i);
+  const fwdProtoMatch = forwarded.match(/proto=([^;,\s"]+)/i);
+  const host = (fwdHostMatch?.[1] || rawHost).toLowerCase();
+  const protoHeader = (
+    fwdProtoMatch?.[1] ||
+    headerValue(req, 'x-forwarded-proto').split(',')[0].trim() ||
+    ''
+  ).toLowerCase();
+
+  const isLoopback =
+    host.startsWith('127.0.0.1') || host.startsWith('localhost');
+
+  // Behind AI Studio reverse proxy, Host can be 127.0.0.1:3000 while the browser
+  // origin/referer carries the real https://ais-*.run.app domain.
+  if (isLoopback) {
+    for (const candidate of [originHdr, referer]) {
+      if (!candidate || candidate === 'null') continue;
+      try {
+        const u = new URL(candidate);
+        if (
+          u.hostname.endsWith('.run.app') ||
+          u.hostname === 'localhost' ||
+          u.hostname === '127.0.0.1'
+        ) {
+          return u.origin;
+        }
+      } catch {
+        // Ignore invalid URL
+      }
+    }
+  }
+
+  if (!host) return '';
+  const proto =
+    protoHeader === 'http' || protoHeader === 'https'
+      ? protoHeader
+      : isLoopback
+        ? 'http'
+        : 'https';
+  return `${proto}://${host}`;
+}
+
+function applySubRequestCors(req: ReqLike, res: ResLike) {
+  const reqOrigin = headerValue(req, 'origin');
+  const proxyOrigin = getProxyOrigin(req);
+  if (reqOrigin === 'null' || (proxyOrigin && reqOrigin === proxyOrigin)) {
+    res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+    res.setHeader('Vary', 'Origin');
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept');
+}
+
+function verifyViewerTokenOrigin(
   token: string,
   appId: string,
-  serverId: string,
-  targetOrigin: string
-): boolean {
-  if (!token) return false;
+  serverId: string
+): string | null {
+  if (!token) return null;
   const parts = token.split('.');
-  if (parts.length !== 2) return false;
+  if (parts.length !== 2) return null;
   const [payload, sig] = parts;
-  if (!payload || !sig) return false;
+  if (!payload || !sig) return null;
 
   const expected = crypto
     .createHmac('sha256', getViewerTokenSecret())
@@ -175,23 +237,37 @@ function verifyViewerToken(
   const sigBuf = Buffer.from(sig);
   const expBuf = Buffer.from(expected);
   if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-    return false;
+    return null;
   }
 
   try {
     const parsed = JSON.parse(
       Buffer.from(payload, 'base64url').toString('utf8')
     ) as {a?: string; s?: string; o?: string; e?: number};
-    return (
+    if (
       parsed.a === appId &&
       (parsed.s ?? '') === serverId &&
-      parsed.o === targetOrigin &&
+      typeof parsed.o === 'string' &&
+      parsed.o.startsWith('http') &&
       typeof parsed.e === 'number' &&
       parsed.e > Date.now()
-    );
+    ) {
+      return parsed.o;
+    }
+    return null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+function verifyViewerToken(
+  token: string,
+  appId: string,
+  serverId: string,
+  targetOrigin: string
+): boolean {
+  const authorizedOrigin = verifyViewerTokenOrigin(token, appId, serverId);
+  return authorizedOrigin !== null && authorizedOrigin === targetOrigin;
 }
 
 interface LocalKvAdapter {
@@ -455,6 +531,53 @@ async function fetchWithSafeRedirects(
   }
 
   throw new Error('Redirect limit reached');
+}
+
+/**
+ * Detects app-hub wrapper portal links like `https://host/app/<uuid>` whose
+ * same-origin `/api/public/apps/<id>` JSON exposes the actual study app URL.
+ * Unwrapping server-side avoids nested opaque sandbox frames and keeps raw URLs hidden.
+ */
+async function resolveNestedPortalAppUrl(targetUrl: URL): Promise<string | null> {
+  const m = targetUrl.pathname.match(/^\/app\/([a-zA-Z0-9_-]{8,80})\/?$/);
+  if (!m?.[1]) return null;
+  const apiUrl = `${targetUrl.origin}/api/public/apps/${encodeURIComponent(m[1])}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3500);
+  try {
+    await assertSafePublicUrl(apiUrl);
+    const resp = await fetch(apiUrl, {
+      method: 'GET',
+      redirect: 'manual',
+      signal: controller.signal,
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
+        Accept: 'application/json',
+      },
+    });
+    if (!resp.ok) return null;
+    const ct = (resp.headers.get('content-type') || '').toLowerCase();
+    if (!ct.includes('application/json')) return null;
+    const data = (await resp.json()) as {
+      app?: {
+        app_url?: string | null;
+        open_in_new_tab?: boolean;
+        maintenance_mode?: boolean;
+      };
+    };
+    const appObj = data?.app;
+    if (!appObj || appObj.maintenance_mode) return null;
+    const nested = typeof appObj.app_url === 'string' ? appObj.app_url.trim() : '';
+    if (!nested || !/^https?:\/\//i.test(nested)) return null;
+    const nestedParsed = await assertSafePublicUrl(nested);
+    if (nestedParsed.origin === targetUrl.origin) return null;
+    return nestedParsed.toString();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function escapeHtmlAttr(value: string): string {
@@ -784,7 +907,8 @@ function buildSpaRuntimeSnippet(
   finalUrl: URL,
   appId: string,
   serverId: string,
-  viewerToken: string
+  viewerToken: string,
+  proxyOrigin: string
 ): string {
   const locData = {
     href: finalUrl.toString(),
@@ -797,15 +921,19 @@ function buildSpaRuntimeSnippet(
     search: finalUrl.search || '',
     hash: finalUrl.hash || '',
   };
-  const pageProxyBase = `/api/view?id=${encodeURIComponent(appId)}${
+  const basePrefix = `${proxyOrigin}/api/view?id=${encodeURIComponent(appId)}${
     serverId ? `&server=${encodeURIComponent(serverId)}` : ''
-  }&vt=${encodeURIComponent(viewerToken)}&p=`;
+  }&vt=${encodeURIComponent(viewerToken)}`;
+  const pageProxyBase = `${basePrefix}&p=`;
+  const resProxyBase = `${basePrefix}&res=`;
 
   return String.raw`<script id="ksl-spa-runtime">
 (function(){
   var LOC = ${escapeScriptJson(locData)};
   var ORIGIN = LOC.origin;
+  var PROXY_ORIGIN = ${escapeScriptJson(proxyOrigin)};
   var PAGE_PROXY = ${escapeScriptJson(pageProxyBase)};
+  var RES_PROXY = ${escapeScriptJson(resProxyBase)};
   var BLOCK_SOCIAL = /(^|\/\/|\.|\/)(t\.me|telegram\.me|telegram\.dog|telegram\.org|wa\.me|whatsapp\.com|chat\.whatsapp\.com|api\.whatsapp\.com|discord\.gg|discord\.com\/invite)(\/|$|\?|#)|^(tg|whatsapp):/i;
   window.__KSL_LOC__ = LOC;
 
@@ -902,24 +1030,36 @@ function buildSpaRuntimeSnippet(
     };
   } catch(e){}
 
-  // 5. Resolve root-relative fetch() / XHR calls against the target origin
-  function resolveTargetUrl(u){
-    if (typeof u !== 'string') return u;
-    if (/^\/api\/view(\?|$)/.test(u)) return u;
-    if (u.charAt(0) === '/' && u.charAt(1) !== '/') {
-      return ORIGIN + u;
+  // 5. Route same-origin fetch() / XHR calls through HMAC-gated &res= proxy to bypass CORS: null
+  function rewriteApiUrl(u){
+    if (typeof u !== 'string' || !u) return u;
+    if (/^(data|blob|javascript|mailto|tel):/i.test(u)) return u;
+    if (u.indexOf('/api/view?') !== -1) return u;
+    try {
+      var abs = new URL(u, LOC.href);
+      if (PROXY_ORIGIN && abs.origin === PROXY_ORIGIN && abs.pathname.indexOf('/api/view') === 0) {
+        return abs.toString();
+      }
+      if (abs.origin === ORIGIN) {
+        return RES_PROXY + encodeURIComponent(abs.toString());
+      }
+      return abs.toString();
+    } catch(e) {
+      return u;
     }
-    return u;
   }
   try {
     var origFetch = window.fetch;
     if (typeof origFetch === 'function') {
       window.fetch = function(input, init){
         if (typeof input === 'string') {
-          input = resolveTargetUrl(input);
+          input = rewriteApiUrl(input);
         } else if (input instanceof URL) {
-          if (input.origin === window.location.origin && input.pathname.indexOf('/api/view') !== 0) {
-            input = ORIGIN + input.pathname + input.search + input.hash;
+          input = rewriteApiUrl(input.toString());
+        } else if (typeof Request !== 'undefined' && input instanceof Request) {
+          var nextUrl = rewriteApiUrl(input.url);
+          if (nextUrl !== input.url) {
+            try { input = new Request(nextUrl, input); } catch(e){}
           }
         }
         return origFetch.call(this, input, init);
@@ -929,7 +1069,7 @@ function buildSpaRuntimeSnippet(
   try {
     var origXhrOpen = XMLHttpRequest.prototype.open;
     XMLHttpRequest.prototype.open = function(method, url){
-      if (typeof url === 'string') arguments[1] = resolveTargetUrl(url);
+      if (typeof url === 'string') arguments[1] = rewriteApiUrl(url);
       return origXhrOpen.apply(this, arguments);
     };
   } catch(e){}
@@ -1088,9 +1228,10 @@ function shouldProxyScriptUrl(absUrl: URL, targetOrigin: string): boolean {
 function buildJsProxyPrefix(
   appId: string,
   serverId: string,
-  viewerToken: string
+  viewerToken: string,
+  proxyOrigin: string
 ): string {
-  return `/api/view?id=${encodeURIComponent(appId)}${
+  return `${proxyOrigin}/api/view?id=${encodeURIComponent(appId)}${
     serverId ? `&server=${encodeURIComponent(serverId)}` : ''
   }&vt=${encodeURIComponent(viewerToken)}&js=`;
 }
@@ -1156,18 +1297,35 @@ function rewriteJsModule(
       )}${quote}${suffix}`
   );
 
-  // 4. Virtual location reads so client-side routers match the real target route
+  // 4. Virtual location reads so client-side routers & `new URL(to, window.location.origin)`
+  // work cleanly inside opaque sandboxed iframes where real location.origin is "null".
   out = out.replace(
-    /(?<![.\w$])(?:(?:window|globalThis|self)\.)?location\.pathname(?!\s*(?:=[^=]|\+=|-=|\+\+|--))/g,
+    /(?<![.\w$])(?:(?:window|globalThis|self)\.)?location\.pathname\b(?!\s*(?:=[^=]|\+=|-=|\+\+|--))/g,
     '((window.__KSL_LOC__&&window.__KSL_LOC__.pathname)||window.location.pathname)'
   );
   out = out.replace(
-    /(?<![.\w$])(?:(?:window|globalThis|self)\.)?location\.search(?!\s*(?:=[^=]|\+=|-=|\+\+|--))/g,
+    /(?<![.\w$])(?:(?:window|globalThis|self)\.)?location\.search\b(?!\s*(?:=[^=]|\+=|-=|\+\+|--))/g,
     '((window.__KSL_LOC__&&window.__KSL_LOC__.search!=null)?window.__KSL_LOC__.search:window.location.search)'
   );
   out = out.replace(
-    /(?<![.\w$])(?:(?:window|globalThis|self)\.)?location\.hash(?!\s*(?:=[^=]|\+=|-=|\+\+|--))/g,
+    /(?<![.\w$])(?:(?:window|globalThis|self)\.)?location\.hash\b(?!\s*(?:=[^=]|\+=|-=|\+\+|--))/g,
     '((window.__KSL_LOC__&&window.__KSL_LOC__.hash!=null)?window.__KSL_LOC__.hash:window.location.hash)'
+  );
+  out = out.replace(
+    /(?<![.\w$])(?:(?:window|globalThis|self)\.)?location\.origin\b(?!\s*(?:=[^=]|\+=|-=|\+\+|--))/g,
+    '((window.__KSL_LOC__&&window.__KSL_LOC__.origin)||window.location.origin)'
+  );
+  out = out.replace(
+    /(?<![.\w$])(?:(?:window|globalThis|self)\.)?location\.hostname\b(?!\s*(?:=[^=]|\+=|-=|\+\+|--))/g,
+    '((window.__KSL_LOC__&&window.__KSL_LOC__.hostname)||window.location.hostname)'
+  );
+  out = out.replace(
+    /(?<![.\w$])(?:(?:window|globalThis|self)\.)?location\.host\b(?!\s*(?:=[^=]|\+=|-=|\+\+|--))/g,
+    '((window.__KSL_LOC__&&window.__KSL_LOC__.host)||window.location.host)'
+  );
+  out = out.replace(
+    /(?<![.\w$])(?:(?:window|globalThis|self)\.)?location\.href\b(?!\s*(?:=[^=]|\+=|-=|\+\+|--))/g,
+    '((window.__KSL_LOC__&&window.__KSL_LOC__.href)||window.location.href)'
   );
 
   return out;
@@ -1222,12 +1380,19 @@ function injectBaseTag(
   appId: string,
   serverId: string,
   viewerToken: string,
+  proxyOrigin: string,
   blockSocialLinks: boolean,
   securityShieldEnabled: boolean
 ): string {
   const safeBase = escapeHtmlAttr(finalUrl.toString());
-  const jsProxyPrefix = buildJsProxyPrefix(appId, serverId, viewerToken);
-  const spaRuntime = buildSpaRuntimeSnippet(finalUrl, appId, serverId, viewerToken);
+  const jsProxyPrefix = buildJsProxyPrefix(appId, serverId, viewerToken, proxyOrigin);
+  const spaRuntime = buildSpaRuntimeSnippet(
+    finalUrl,
+    appId,
+    serverId,
+    viewerToken,
+    proxyOrigin
+  );
   const socialGuard = blockSocialLinks ? SOCIAL_BLOCKER_SNIPPET : '';
   const antiCopy = securityShieldEnabled ? ANTI_COPY_SNIPPET : '';
   const injection = `<base href="${safeBase}" /><meta name="referrer" content="no-referrer" />${spaRuntime}${antiCopy}${socialGuard}`;
@@ -1319,20 +1484,35 @@ function applySecurityHeaders(res: ResLike, cacheControl = 'no-store') {
 export default async function handler(req: ReqLike, res: ResLike) {
   applySecurityHeaders(res);
 
-  if (req.method !== 'GET') {
-    res.status(405).json({error: 'Method not allowed'});
-    return;
-  }
-
+  const method = (req.method || 'GET').toUpperCase();
   const appId = getQueryParam(req, 'id');
   const serverId = getQueryParam(req, 'server');
   const jsParam = getQueryParam(req, 'js');
+  const resParam = getQueryParam(req, 'res');
   const pageParam = getQueryParam(req, 'p');
   const viewerTokenParam = getQueryParam(req, 'vt');
   const checkOnly = getQueryParam(req, 'check') === '1';
   const fresh = getQueryParam(req, 'fresh') === '1';
+  const proxyOrigin = getProxyOrigin(req);
 
-  const isSubRequest = Boolean(jsParam || pageParam);
+  // CORS preflight strictly for signed &res= / &js= sub-requests from opaque sandboxed iframes
+  if (method === 'OPTIONS' && (resParam || jsParam)) {
+    if (!appId || !verifyViewerTokenOrigin(viewerTokenParam, appId, serverId)) {
+      res.status(403).send('');
+      return;
+    }
+    applySubRequestCors(req, res);
+    res.status(204).send('');
+    return;
+  }
+
+  const allowedMethods = resParam ? ['GET', 'POST', 'HEAD'] : ['GET'];
+  if (!allowedMethods.includes(method)) {
+    res.status(405).json({error: 'Method not allowed'});
+    return;
+  }
+
+  const isSubRequest = Boolean(jsParam || pageParam || resParam);
   if (!isSubRequest && !isSameOriginViewerRequest(req)) {
     res.status(403).send(
       renderProxyNoticeHtml(
@@ -1380,19 +1560,17 @@ export default async function handler(req: ReqLike, res: ResLike) {
     }
 
     const registeredParsed = await assertSafePublicUrl(registeredUrl);
-    const targetOrigin = registeredParsed.origin;
+    const tokenOrigin = verifyViewerTokenOrigin(viewerTokenParam, appId, serverId);
+    const authorizedOrigin = tokenOrigin || registeredParsed.origin;
 
     // 1. Sub-request: same-origin JS module proxy with virtual location rewrite
     if (jsParam) {
-      if (
-        !verifyViewerToken(viewerTokenParam, appId, serverId, targetOrigin) &&
-        !isSameOriginViewerRequest(req)
-      ) {
+      if (!tokenOrigin && !isSameOriginViewerRequest(req)) {
         res.status(403).send('// Forbidden');
         return;
       }
       const scriptParsed = await assertSafePublicUrl(jsParam);
-      if (scriptParsed.origin !== targetOrigin) {
+      if (scriptParsed.origin !== authorizedOrigin) {
         res.status(403).send('// Cross-origin module rejected');
         return;
       }
@@ -1400,7 +1578,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
         scriptParsed.toString(),
         'application/javascript,text/javascript,*/*;q=0.5'
       );
-      if (finalUrl.origin !== targetOrigin) {
+      if (finalUrl.origin !== authorizedOrigin) {
         res.status(403).send('// Redirect origin mismatch');
         return;
       }
@@ -1413,27 +1591,80 @@ export default async function handler(req: ReqLike, res: ResLike) {
       const jsProxyPrefix = buildJsProxyPrefix(
         appId,
         serverId,
-        viewerTokenParam || createViewerToken(appId, serverId, targetOrigin)
+        viewerTokenParam || createViewerToken(appId, serverId, authorizedOrigin),
+        proxyOrigin
       );
       const rewrittenJs = rewriteJsModule(
         rawJs,
         finalUrl,
-        targetOrigin,
+        authorizedOrigin,
         jsProxyPrefix
       );
       applySecurityHeaders(res, 'private, max-age=600');
+      if (tokenOrigin) applySubRequestCors(req, res);
       res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
       res.status(response.status >= 400 ? response.status : 200).send(rewrittenJs);
+      return;
+    }
+
+    // 1b. Sub-request: HMAC-gated same-origin API/data proxy for CORS-less SPA backends
+    if (resParam) {
+      if (!tokenOrigin) {
+        res.status(403).json({error: 'Forbidden'});
+        return;
+      }
+      const resParsed = await assertSafePublicUrl(resParam);
+      if (resParsed.origin !== tokenOrigin) {
+        res.status(403).json({error: 'Cross-origin request rejected'});
+        return;
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+      try {
+        const forwardHeaders: Record<string, string> = {
+          'User-Agent':
+            'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
+          Accept: headerValue(req, 'accept') || 'application/json,text/plain,*/*',
+        };
+        let bodyPayload: string | undefined;
+        if (method === 'POST' && req.body !== undefined && req.body !== null) {
+          const serialized =
+            typeof req.body === 'string' ? req.body : JSON.stringify(req.body);
+          if (serialized.length > 256 * 1024) {
+            res.status(413).json({error: 'Request payload too large'});
+            return;
+          }
+          bodyPayload = serialized;
+          forwardHeaders['Content-Type'] =
+            headerValue(req, 'content-type') || 'application/json';
+        }
+        const upstream = await fetch(resParsed.toString(), {
+          method,
+          redirect: 'manual',
+          signal: controller.signal,
+          headers: forwardHeaders,
+          body: bodyPayload,
+        });
+        const buf = await upstream.arrayBuffer();
+        if (buf.byteLength > MAX_BYTES) {
+          res.status(413).json({error: 'Response too large'});
+          return;
+        }
+        applySecurityHeaders(res, 'no-store');
+        applySubRequestCors(req, res);
+        const ct = upstream.headers.get('content-type');
+        if (ct) res.setHeader('Content-Type', ct);
+        res.status(upstream.status).send(Buffer.from(buf));
+      } finally {
+        clearTimeout(timer);
+      }
       return;
     }
 
     // 2. Sub-request: same-origin internal page navigation
     let effectiveTargetUrl = registeredParsed.toString();
     if (pageParam) {
-      if (
-        !verifyViewerToken(viewerTokenParam, appId, serverId, targetOrigin) &&
-        !isSameOriginViewerRequest(req)
-      ) {
+      if (!tokenOrigin && !isSameOriginViewerRequest(req)) {
         res
           .status(403)
           .send(
@@ -1445,7 +1676,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
         return;
       }
       const nextParsed = await assertSafePublicUrl(pageParam);
-      if (nextParsed.origin !== targetOrigin) {
+      if (nextParsed.origin !== authorizedOrigin) {
         res
           .status(403)
           .send(
@@ -1471,6 +1702,19 @@ export default async function handler(req: ReqLike, res: ResLike) {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.status(200).send(renderMediaPlayerHtml(directMedia));
       return;
+    }
+
+    // 3b. Auto-unwrap nested app-hub wrapper links (e.g. /app/<id> portals with same-origin XFO)
+    const unwrappedUrl = await resolveNestedPortalAppUrl(new URL(effectiveTargetUrl));
+    if (unwrappedUrl) {
+      effectiveTargetUrl = unwrappedUrl;
+      const unwrappedMedia = resolveDirectMedia(effectiveTargetUrl);
+      if (unwrappedMedia) {
+        applySecurityHeaders(res, 'no-store');
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.status(200).send(renderMediaPlayerHtml(unwrappedMedia));
+        return;
+      }
     }
 
     // 4. Fetch HTML / document from target
@@ -1557,6 +1801,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
         appId,
         serverId,
         nextViewerToken,
+        proxyOrigin,
         blockSocialLinks,
         securityShieldEnabled
       );

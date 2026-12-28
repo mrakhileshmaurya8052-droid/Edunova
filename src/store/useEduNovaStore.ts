@@ -762,7 +762,12 @@ export function useEduNovaStore() {
         apps: prev.apps.map((app) => (app.id === id ? {...app, ...patch} : app)),
       }));
       void postCloudAction({action: 'updateApp', id, app: patch}).then((res) => {
+        if (res.configured && res.error) {
+          setSyncError(res.error);
+          return;
+        }
         if (res.configured && res.state) {
+          setSyncError(null);
           applyLocalState(mergeState(res.state), true);
         }
       });
@@ -786,7 +791,12 @@ export function useEduNovaStore() {
         apps: [...prev.apps, newItem],
       }));
       void postCloudAction({action: 'addApp', app: newItem}).then((res) => {
+        if (res.configured && res.error) {
+          setSyncError(res.error);
+          return;
+        }
         if (res.configured && res.state) {
+          setSyncError(null);
           applyLocalState(mergeState(res.state), true);
         }
       });
@@ -824,7 +834,12 @@ export function useEduNovaStore() {
       const reindexed = copy.map((item, i) => ({...item, sortOrder: (i + 1) * 10}));
       commitState((prev) => ({...prev, apps: reindexed}));
       void postCloudAction({action: 'resetApps', apps: reindexed}).then((res) => {
+        if (res.configured && res.error) {
+          setSyncError(res.error);
+          return;
+        }
         if (res.configured && res.state) {
+          setSyncError(null);
           applyLocalState(mergeState(res.state), true);
         }
       });
@@ -839,7 +854,12 @@ export function useEduNovaStore() {
         apps: prev.apps.filter((app) => app.id !== id),
       }));
       void postCloudAction({action: 'deleteApp', id}).then((res) => {
+        if (res.configured && res.error) {
+          setSyncError(res.error);
+          return;
+        }
         if (res.configured && res.state) {
+          setSyncError(null);
           applyLocalState(mergeState(res.state), true);
         }
       });
@@ -853,7 +873,12 @@ export function useEduNovaStore() {
       apps: DEFAULT_APPS,
     }));
     void postCloudAction({action: 'resetApps', apps: DEFAULT_APPS}).then((res) => {
+      if (res.configured && res.error) {
+        setSyncError(res.error);
+        return;
+      }
       if (res.configured && res.state) {
+        setSyncError(null);
         applyLocalState(mergeState(res.state), true);
       }
     });

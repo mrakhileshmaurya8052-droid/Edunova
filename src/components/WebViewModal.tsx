@@ -42,7 +42,7 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
   const blockSocial = settings.blockSocialLinks !== false;
 
   const useProxy =
-    syncMode === 'cloud' &&
+    syncMode !== 'local' &&
     (!activeUrl.trim() || media.kind === 'page' || app.viewerMode === 'proxy');
 
   const isVideoLike =

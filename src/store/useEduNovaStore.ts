@@ -10,9 +10,15 @@ import {
   ApprovalStatus,
   EduNovaSettings,
   EduNovaState,
+  LinkHealthResult,
   PaymentSubmission,
 } from '../types';
-import {fetchCloudState, postCloudAction} from '../utils/cloudSync';
+import {
+  BulkAppOp,
+  BulkSubmissionOp,
+  fetchCloudState,
+  postCloudAction,
+} from '../utils/cloudSync';
 import {deleteCookie, getCookie, setCookie} from '../utils/cookies';
 import {getDeviceProfile} from '../utils/deviceLock';
 import {normalizePhoneDigits} from '../utils/image';
@@ -127,6 +133,14 @@ function mergeState(raw?: Partial<EduNovaState> | null): EduNovaState {
     settings: mergedSettings,
     apps,
     submissions: Array.isArray(raw.submissions) ? raw.submissions : [],
+    auditLogs: Array.isArray(raw.auditLogs) ? raw.auditLogs : [],
+    appStats:
+      raw.appStats && typeof raw.appStats === 'object'
+        ? {
+            totals: raw.appStats.totals ?? {},
+            daily: raw.appStats.daily ?? {},
+          }
+        : {totals: {}, daily: {}},
   };
 }
 
@@ -911,6 +925,71 @@ export function useEduNovaStore() {
     [applyLocalState]
   );
 
+  const bulkUpdateSubmissions = useCallback(
+    async (ids: string[], op: BulkSubmissionOp): Promise<boolean> => {
+      if (ids.length === 0) return false;
+      const res = await postCloudAction({action: 'bulkUpdateSubmissions', ids, op});
+      if (res.configured && res.error) {
+        setSyncError(res.error);
+        return false;
+      }
+      if (res.configured && res.state) {
+        setSyncError(null);
+        applyLocalState(mergeState(res.state), true);
+        return true;
+      }
+      return false;
+    },
+    [applyLocalState]
+  );
+
+  const bulkUpdateApps = useCallback(
+    async (ids: string[], op: BulkAppOp, value?: string): Promise<boolean> => {
+      if (ids.length === 0) return false;
+      const res = await postCloudAction({action: 'bulkUpdateApps', ids, op, value});
+      if (res.configured && res.error) {
+        setSyncError(res.error);
+        return false;
+      }
+      if (res.configured && res.state) {
+        setSyncError(null);
+        applyLocalState(mergeState(res.state), true);
+        return true;
+      }
+      return false;
+    },
+    [applyLocalState]
+  );
+
+  const checkLinksHealth = useCallback(
+    async (appIds?: string[]): Promise<{results: LinkHealthResult[]; checkedAt: string; error?: string}> => {
+      const res = await postCloudAction({action: 'checkLinks', appIds});
+      if (res.configured && res.state) {
+        applyLocalState(mergeState(res.state), true);
+      }
+      if (res.error) {
+        return {results: [], checkedAt: new Date().toISOString(), error: res.error};
+      }
+      return {
+        results: Array.isArray(res.healthResults) ? res.healthResults : [],
+        checkedAt: res.checkedAt || new Date().toISOString(),
+      };
+    },
+    [applyLocalState]
+  );
+
+  const clearAuditLogs = useCallback(async () => {
+    const res = await postCloudAction({action: 'clearAuditLogs'});
+    if (res.configured && res.state) {
+      applyLocalState(mergeState(res.state), true);
+    }
+  }, [applyLocalState]);
+
+  const trackAppOpen = useCallback((appId: string) => {
+    if (!appId) return;
+    void postCloudAction({action: 'trackOpen', appId}).catch(() => undefined);
+  }, []);
+
   const currentSubmission =
     state.submissions.find((s) => s.id === session.submissionId) ?? null;
 
@@ -923,6 +1002,8 @@ export function useEduNovaStore() {
     settings: state.settings,
     apps: state.apps,
     submissions: state.submissions,
+    auditLogs: state.auditLogs ?? [],
+    appStats: state.appStats ?? {totals: {}, daily: {}},
     session,
     currentSubmission,
     activeMembers,
@@ -941,6 +1022,11 @@ export function useEduNovaStore() {
     bulkUnblockAll,
     bulkSetCategoryBadge,
     bulkSetAppsEnabled,
+    bulkUpdateSubmissions,
+    bulkUpdateApps,
+    checkLinksHealth,
+    clearAuditLogs,
+    trackAppOpen,
     resetSubmission,
     selectSubmission,
     updateSubmissionStatus,

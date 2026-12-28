@@ -1,12 +1,16 @@
-import React, {useMemo, useRef, useState} from 'react';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
+  Activity,
   ArrowDown,
   ArrowLeft,
   ArrowUp,
   Ban,
+  BarChart3,
+  Calendar,
   Check,
   CheckCheck,
   CheckCircle2,
+  Command,
   Copy,
   Crown,
   Database,
@@ -15,9 +19,11 @@ import {
   EyeOff,
   FileSpreadsheet,
   FolderPlus,
+  History,
   ImagePlus,
   LayoutDashboard,
   Lock,
+  Megaphone,
   Palette,
   Pencil,
   Plus,
@@ -45,9 +51,12 @@ import {GENERATED_ASSETS} from '../data/defaults';
 import {SyncMode} from '../store/useEduNovaStore';
 import {
   AppItem,
+  AppStats,
   ApprovalStatus,
+  AuditLogEntry,
   EduNovaSettings,
   HeroSlide,
+  LinkHealthResult,
   PaymentSubmission,
   STORE_CATEGORIES,
   ServerLink,
@@ -55,6 +64,8 @@ import {
   ViewerMode,
 } from '../types';
 import {
+  BulkAppOp,
+  BulkSubmissionOp,
   clearAdminBearerToken,
   postCloudAction,
   setAdminBearerToken,
@@ -67,6 +78,11 @@ import {
   readAndCompressImage,
 } from '../utils/image';
 import {AppLogoMark} from './AppLogoMark';
+import {AdminAnalyticsTab} from './admin/AdminAnalyticsTab';
+import {AdminAuditTab} from './admin/AdminAuditTab';
+import {AdminBroadcastTab} from './admin/AdminBroadcastTab';
+import {AdminCommandPalette} from './admin/AdminCommandPalette';
+import {AdminHealthTab} from './admin/AdminHealthTab';
 
 interface AdminPanelProps {
   settings: EduNovaSettings;
@@ -102,9 +118,27 @@ interface AdminPanelProps {
   onResetApps: () => void;
   onUpdateSubmissionStatus: (id: string, status: ApprovalStatus) => void;
   onDeleteSubmission: (id: string) => void;
+  auditLogs?: AuditLogEntry[];
+  appStats?: AppStats;
+  onBulkUpdateSubmissions?: (ids: string[], op: BulkSubmissionOp) => Promise<boolean>;
+  onBulkUpdateApps?: (ids: string[], op: BulkAppOp, value?: string) => Promise<boolean>;
+  onScanLinks?: (
+    appIds?: string[]
+  ) => Promise<{results: LinkHealthResult[]; checkedAt: string; error?: string}>;
+  onClearAuditLogs?: () => Promise<void>;
 }
 
-type AdminTab = 'overview' | 'members' | 'content' | 'design' | 'vip' | 'backup';
+type AdminTab =
+  | 'overview'
+  | 'analytics'
+  | 'health'
+  | 'members'
+  | 'content'
+  | 'broadcast'
+  | 'design'
+  | 'vip'
+  | 'audit'
+  | 'backup';
 
 type MemberFilter =
   | 'all'
@@ -191,6 +225,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   onResetApps,
   onUpdateSubmissionStatus,
   onDeleteSubmission,
+  auditLogs = [],
+  appStats = {totals: {}, daily: {}},
+  onBulkUpdateSubmissions,
+  onBulkUpdateApps,
+  onScanLinks,
+  onClearAuditLogs,
 }) => {
   const [authenticated, setAuthenticated] = useState(false);
   const [passcode, setPasscode] = useState('');
@@ -223,6 +263,23 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [appForm, setAppForm] = useState<Omit<AppItem, 'id'>>(() =>
     createEmptyApp('Apps')
   );
+
+  // Advanced Admin state
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [selectedSubIds, setSelectedSubIds] = useState<string[]>([]);
+  const [selectedAppIds, setSelectedAppIds] = useState<string[]>([]);
+  const [bulkCategory, setBulkCategory] = useState<StoreCategory>('Apps');
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdOpen((o) => !o);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   // Hidden file input refs
   const qrInputRef = useRef<HTMLInputElement | null>(null);
@@ -600,6 +657,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     badge?: number;
   }> = [
     {id: 'overview', label: 'Dashboard', icon: LayoutDashboard},
+    {id: 'analytics', label: 'Analytics', icon: BarChart3},
+    {id: 'health', label: 'Link Health', icon: Activity},
     {
       id: 'members',
       label: 'VIP Members',
@@ -607,8 +666,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       badge: stats.pending > 0 ? stats.pending : undefined,
     },
     {id: 'content', label: 'Store & Servers', icon: Server},
+    {id: 'broadcast', label: 'Broadcast', icon: Megaphone},
     {id: 'design', label: 'Entry & Banners', icon: Palette},
     {id: 'vip', label: 'VIP Controls', icon: Crown},
+    {id: 'audit', label: 'Audit Log', icon: History},
     {id: 'backup', label: 'Security & Backup', icon: Database},
   ];
 
@@ -638,6 +699,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setCmdOpen(true)}
+              aria-label="Open command palette"
+              className="min-h-[36px] px-2.5 rounded-xl bg-white/8 hover:bg-white/14 border border-white/10 text-xs font-bold text-amber-200 flex items-center gap-1.5 cursor-pointer"
+            >
+              <Command className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Ctrl+K</span>
+            </button>
             <button
               type="button"
               onClick={() => void handleForceSync()}
@@ -1137,6 +1207,63 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
             </div>
 
+            {/* Bulk Member Action Bar */}
+            {filteredSubmissions.length > 0 && (
+              <div className="rounded-2xl bg-[#13110d] border border-white/10 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-2 text-xs font-bold text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={
+                      filteredSubmissions.length > 0 &&
+                      filteredSubmissions.every((s) => selectedSubIds.includes(s.id))
+                    }
+                    onChange={(e) =>
+                      setSelectedSubIds(
+                        e.target.checked ? filteredSubmissions.map((s) => s.id) : []
+                      )
+                    }
+                    className="accent-amber-400 w-4 h-4"
+                  />
+                  <span>
+                    {selectedSubIds.length > 0
+                      ? `${selectedSubIds.length} selected`
+                      : 'Select all filtered'}
+                  </span>
+                </label>
+
+                {selectedSubIds.length > 0 && onBulkUpdateSubmissions && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(
+                      [
+                        {op: 'approve', label: 'Approve', cls: 'bg-emerald-500 text-slate-950'},
+                        {op: 'extend30d', label: '+30 Days', cls: 'bg-amber-400 text-slate-950'},
+                        {op: 'unlockDevice', label: 'Unlock Dev', cls: 'bg-sky-500/25 text-sky-200'},
+                        {op: 'block', label: 'Block', cls: 'bg-rose-500/25 text-rose-200'},
+                        {op: 'unblock', label: 'Unblock', cls: 'bg-white/12 text-white'},
+                        {op: 'delete', label: 'Delete', cls: 'bg-red-600 text-white'},
+                      ] as const
+                    ).map((btn) => (
+                      <button
+                        key={btn.op}
+                        type="button"
+                        onClick={() => {
+                          void onBulkUpdateSubmissions(selectedSubIds, btn.op).then((ok) => {
+                            if (ok) {
+                              showToast(`Applied ${btn.label} to ${selectedSubIds.length} member(s)`);
+                              setSelectedSubIds([]);
+                            }
+                          });
+                        }}
+                        className={`px-2.5 py-1 rounded-lg text-[10px] font-extrabold cursor-pointer ${btn.cls}`}
+                      >
+                        {btn.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Members List */}
             {filteredSubmissions.length === 0 ? (
               <div className="rounded-2xl bg-[#13100b] border border-white/10 py-10 text-center text-xs text-slate-400">
@@ -1149,22 +1276,39 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     settings.telegramSupportLink || settings.telegramLink,
                     `Hello ${s.name} (${s.phone}), Khatu Shyam Learning VIP Status: ${s.status.toUpperCase()}.`
                   );
+                  const expMs = s.expiresAt ? Date.parse(s.expiresAt) : 0;
+                  const daysLeft = expMs ? Math.ceil((expMs - Date.now()) / 86400000) : null;
+                  const isSelected = selectedSubIds.includes(s.id);
                   return (
                     <div
                       key={s.id}
                       className={`rounded-2xl p-4 border space-y-3 ${
-                        s.blocked
-                          ? 'bg-rose-950/35 border-rose-500/45'
-                          : s.status === 'approved'
-                            ? 'bg-[#12130d] border-emerald-500/35'
-                            : s.status === 'rejected'
-                              ? 'bg-[#171010] border-rose-500/30'
-                              : 'bg-[#14110b] border-amber-500/35'
+                        isSelected
+                          ? 'ring-2 ring-amber-400/70 bg-[#18140d] border-amber-400/60'
+                          : s.blocked
+                            ? 'bg-rose-950/35 border-rose-500/45'
+                            : s.status === 'approved'
+                              ? 'bg-[#12130d] border-emerald-500/35'
+                              : s.status === 'rejected'
+                                ? 'bg-[#171010] border-rose-500/30'
+                                : 'bg-[#14110b] border-amber-500/35'
                       }`}
                     >
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0">
                           <div className="flex items-center flex-wrap gap-1.5">
+                            <input
+                              type="checkbox"
+                              checked={isSelected}
+                              onChange={(e) =>
+                                setSelectedSubIds((prev) =>
+                                  e.target.checked
+                                    ? [...prev, s.id]
+                                    : prev.filter((id) => id !== s.id)
+                                )
+                              }
+                              className="accent-amber-400 w-3.5 h-3.5 cursor-pointer"
+                            />
                             <h3 className="font-display text-sm font-extrabold text-white truncate">
                               {s.name}
                             </h3>
@@ -1181,6 +1325,19 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             >
                               {s.blocked ? 'BLOCKED' : s.status}
                             </span>
+                            {daysLeft !== null && (
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[9px] font-extrabold uppercase ${
+                                  daysLeft <= 0
+                                    ? 'bg-red-600 text-white'
+                                    : daysLeft <= 7
+                                      ? 'bg-orange-500/30 text-orange-200'
+                                      : 'bg-sky-500/20 text-sky-200'
+                                }`}
+                              >
+                                {daysLeft <= 0 ? 'EXPIRED' : `${daysLeft}d left`}
+                              </span>
+                            )}
                           </div>
                           <p className="font-mono text-xs font-bold text-amber-200 mt-0.5">
                             {s.phone}
@@ -1281,6 +1438,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         >
                           <RotateCcw className="w-3 h-3" />
                           Reset Dev
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const cur = s.expiresAt ? Date.parse(s.expiresAt) : 0;
+                            const base = cur > Date.now() ? cur : Date.now();
+                            onUpdateSubmission(s.id, {
+                              expiresAt: new Date(base + 30 * 86400000).toISOString(),
+                            });
+                            showToast(`${s.name} extended +30 days!`);
+                          }}
+                          className="min-h-[32px] px-2.5 rounded-lg bg-amber-500/20 text-amber-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Calendar className="w-3 h-3" />
+                          +30d
                         </button>
                         <button
                           type="button"
@@ -1766,6 +1938,120 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
             </div>
 
+            {/* Bulk App Toolbar */}
+            {filteredApps.length > 0 && (
+              <div className="rounded-2xl bg-[#13110d] border border-white/10 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-2 text-xs font-bold text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={
+                      filteredApps.length > 0 &&
+                      filteredApps.every((a) => selectedAppIds.includes(a.id))
+                    }
+                    onChange={(e) =>
+                      setSelectedAppIds(
+                        e.target.checked ? filteredApps.map((a) => a.id) : []
+                      )
+                    }
+                    className="accent-amber-400 w-4 h-4"
+                  />
+                  <span>
+                    {selectedAppIds.length > 0
+                      ? `${selectedAppIds.length} app(s) selected`
+                      : 'Bulk select apps'}
+                  </span>
+                </label>
+
+                {selectedAppIds.length > 0 && onBulkUpdateApps && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void onBulkUpdateApps(selectedAppIds, 'enable').then((ok) => {
+                          if (ok) {
+                            showToast(`Enabled ${selectedAppIds.length} app(s)`);
+                            setSelectedAppIds([]);
+                          }
+                        })
+                      }
+                      className="px-2.5 py-1 rounded-lg bg-emerald-500 text-slate-950 text-[10px] font-extrabold cursor-pointer"
+                    >
+                      Enable
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void onBulkUpdateApps(selectedAppIds, 'disable').then((ok) => {
+                          if (ok) {
+                            showToast(`Disabled ${selectedAppIds.length} app(s)`);
+                            setSelectedAppIds([]);
+                          }
+                        })
+                      }
+                      className="px-2.5 py-1 rounded-lg bg-white/12 text-slate-100 text-[10px] font-extrabold cursor-pointer"
+                    >
+                      Hide
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void onBulkUpdateApps(selectedAppIds, 'setBadge', 'VIP').then((ok) => {
+                          if (ok) {
+                            showToast('Marked VIP');
+                            setSelectedAppIds([]);
+                          }
+                        })
+                      }
+                      className="px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 text-[10px] font-extrabold cursor-pointer"
+                    >
+                      Set VIP
+                    </button>
+                    <select
+                      value={bulkCategory}
+                      onChange={(e) => setBulkCategory(e.target.value as StoreCategory)}
+                      className="rounded-lg bg-black/60 border border-white/15 text-[10px] font-bold text-white px-2 py-1"
+                    >
+                      {STORE_CATEGORIES.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void onBulkUpdateApps(selectedAppIds, 'setCategory', bulkCategory).then(
+                          (ok) => {
+                            if (ok) {
+                              showToast(`Moved to ${bulkCategory}`);
+                              setSelectedAppIds([]);
+                            }
+                          }
+                        )
+                      }
+                      className="px-2.5 py-1 rounded-lg bg-sky-500/25 text-sky-200 text-[10px] font-extrabold cursor-pointer"
+                    >
+                      Move
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void onBulkUpdateApps(selectedAppIds, 'delete').then((ok) => {
+                          if (ok) {
+                            showToast(`Deleted ${selectedAppIds.length} app(s)`);
+                            setSelectedAppIds([]);
+                          }
+                        })
+                      }
+                      className="px-2.5 py-1 rounded-lg bg-red-600 text-white text-[10px] font-extrabold cursor-pointer"
+                    >
+                      Delete
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Items List */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {filteredApps.map((item) => {
@@ -1776,18 +2062,34 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     ? item.servers.filter((s) => s.url?.trim()).length
                     : 1
                 );
+                const opens = Number(appStats.totals?.[item.id]) || 0;
+                const isAppSel = selectedAppIds.includes(item.id);
                 return (
                   <div
                     key={item.id}
                     className={`rounded-2xl p-3.5 border flex flex-col gap-3 ${
-                      item.enabled === false
-                        ? 'bg-[#0e0d0c] border-white/8 opacity-65'
-                        : isVip
-                          ? 'bg-[#15110a] border-amber-500/35'
-                          : 'bg-[#12100d] border-white/12'
+                      isAppSel
+                        ? 'ring-2 ring-amber-400/70 bg-[#1a150c] border-amber-400/60'
+                        : item.enabled === false
+                          ? 'bg-[#0e0d0c] border-white/8 opacity-65'
+                          : isVip
+                            ? 'bg-[#15110a] border-amber-500/35'
+                            : 'bg-[#12100d] border-white/12'
                     }`}
                   >
                     <div className="flex items-center gap-3 min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={isAppSel}
+                        onChange={(e) =>
+                          setSelectedAppIds((prev) =>
+                            e.target.checked
+                              ? [...prev, item.id]
+                              : prev.filter((id) => id !== item.id)
+                          )
+                        }
+                        className="accent-amber-400 w-3.5 h-3.5 shrink-0 cursor-pointer"
+                      />
                       <AppLogoMark app={item} size="sm" />
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5 flex-wrap">
@@ -1803,6 +2105,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           >
                             {item.badgeText || 'FREE'}
                           </span>
+                          {opens > 0 && (
+                            <span className="px-2 py-0.5 rounded-full bg-sky-500/20 text-sky-200 text-[9px] font-extrabold">
+                              {opens} opens
+                            </span>
+                          )}
                         </div>
                         <p className="text-[11px] text-slate-400 truncate mt-0.5">
                           {item.category || 'Apps'} • {srvCount}{' '}
@@ -2450,7 +2757,94 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </div>
           </div>
         )}
+
+        {tab === 'analytics' && (
+          <AdminAnalyticsTab
+            settings={settings}
+            apps={apps}
+            submissions={submissions}
+            appStats={appStats}
+            activeMembers={activeMembers}
+            onEditApp={(app) => {
+              setTab('content');
+              openEditItem(app);
+            }}
+          />
+        )}
+
+        {tab === 'health' && (
+          <AdminHealthTab
+            apps={apps}
+            onScanLinks={
+              onScanLinks ||
+              (async () => ({
+                results: [],
+                checkedAt: new Date().toISOString(),
+                error: 'Scanner unavailable',
+              }))
+            }
+            onBulkDisableApps={(ids) =>
+              onBulkUpdateApps
+                ? onBulkUpdateApps(ids, 'disable')
+                : Promise.resolve(false)
+            }
+            onForceAllProxy={() =>
+              onBulkUpdateApps
+                ? onBulkUpdateApps(
+                    apps.map((a) => a.id),
+                    'forceProxy'
+                  )
+                : Promise.resolve(false)
+            }
+            onEditApp={(app) => {
+              setTab('content');
+              openEditItem(app);
+            }}
+          />
+        )}
+
+        {tab === 'broadcast' && (
+          <AdminBroadcastTab
+            settings={settings}
+            onUpdateSettings={(patch) => {
+              onUpdateSettings(patch);
+              setDraft((d) => ({...d, ...patch}));
+              showToast('Broadcast settings saved!');
+            }}
+          />
+        )}
+
+        {tab === 'audit' && (
+          <AdminAuditTab
+            logs={auditLogs}
+            onClearLogs={onClearAuditLogs || (async () => undefined)}
+          />
+        )}
       </main>
+
+      <AdminCommandPalette
+        open={cmdOpen}
+        onClose={() => setCmdOpen(false)}
+        apps={apps}
+        submissions={submissions}
+        maintenanceMode={Boolean(settings.maintenanceMode)}
+        onJumpTab={(t) => setTab(t as AdminTab)}
+        onEditApp={(app) => {
+          setTab('content');
+          openEditItem(app);
+        }}
+        onApprovePending={() => {
+          void onBulkApprovePending();
+          showToast('Approved all pending members');
+        }}
+        onToggleMaintenance={() => {
+          const next = !settings.maintenanceMode;
+          onUpdateSettings({maintenanceMode: next});
+          setDraft((d) => ({...d, maintenanceMode: next}));
+          showToast(next ? 'Maintenance ON' : 'Maintenance OFF');
+        }}
+        onRunHealthScan={() => setTab('health')}
+      />
 
       {/* Screenshot Zoom Lightbox */}
       {zoomScreenshot && (

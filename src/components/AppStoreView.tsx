@@ -1,5 +1,6 @@
 import React, {useMemo, useState} from 'react';
 import {
+  AlertTriangle,
   ArrowUpRight,
   Bell,
   BookOpen,
@@ -10,6 +11,7 @@ import {
   Gift,
   Globe,
   HelpCircle,
+  Info,
   Layers,
   LayoutGrid,
   LogOut,
@@ -18,6 +20,7 @@ import {
   RefreshCw,
   Search,
   Send,
+  Sparkles,
   Trophy,
   X,
 } from 'lucide-react';
@@ -111,6 +114,13 @@ export const AppStoreView: React.FC<AppStoreViewProps> = ({
   const [search, setSearch] = useState('');
   const [refreshing, setRefreshing] = useState(false);
   const [showNotice, setShowNotice] = useState(false);
+  const [dismissedBroadcastAt, setDismissedBroadcastAt] = useState<string>('');
+  const broadcast = settings.broadcast;
+  const broadcastKey = broadcast?.updatedAt || broadcast?.title || '';
+  const showBroadcast =
+    Boolean(broadcast?.enabled) &&
+    Boolean(broadcast?.title?.trim() || broadcast?.message?.trim()) &&
+    dismissedBroadcastAt !== broadcastKey;
 
   const logoSrc = settings.storeLogoDataUrl || GENERATED_ASSETS.logoMark;
   const telegramUrl = normalizeTelegramUrl(settings.telegramLink);
@@ -235,6 +245,49 @@ export const AppStoreView: React.FC<AppStoreViewProps> = ({
       </header>
 
       <main className="relative z-10 w-full max-w-3xl mx-auto px-4 pt-4 space-y-5">
+        {showBroadcast && broadcast && (
+          <div
+            role="status"
+            className={`rounded-2xl border px-4 py-3 flex items-start justify-between gap-3 ${
+              broadcast.level === 'urgent'
+                ? 'bg-rose-950/80 border-rose-400/50 text-rose-100'
+                : broadcast.level === 'promo'
+                  ? 'bg-amber-950/75 border-amber-400/50 text-amber-100'
+                  : 'bg-sky-950/75 border-sky-400/45 text-sky-100'
+            }`}
+          >
+            <div className="flex items-start gap-2.5 min-w-0">
+              {broadcast.level === 'urgent' ? (
+                <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0 text-rose-300" />
+              ) : broadcast.level === 'promo' ? (
+                <Sparkles className="w-4 h-4 mt-0.5 shrink-0 text-amber-300" />
+              ) : (
+                <Info className="w-4 h-4 mt-0.5 shrink-0 text-sky-300" />
+              )}
+              <div className="min-w-0">
+                {broadcast.title && (
+                  <p className="text-xs font-extrabold leading-snug">{broadcast.title}</p>
+                )}
+                {broadcast.message && (
+                  <p className="text-[11px] opacity-90 mt-0.5 leading-relaxed">
+                    {broadcast.message}
+                  </p>
+                )}
+              </div>
+            </div>
+            {broadcast.dismissible !== false && (
+              <button
+                type="button"
+                aria-label="Dismiss announcement"
+                onClick={() => setDismissedBroadcastAt(broadcastKey)}
+                className="w-6 h-6 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center shrink-0 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Welcome Back Banner matching Video 1 (0:56) */}
         <section className="rounded-[22px] bg-[#14110c]/95 border border-amber-500/28 px-4 py-3.5 shadow-[0_14px_40px_-18px_rgba(0,0,0,0.9)]">
           <p className="text-xs text-slate-400 font-medium">Welcome back,</p>

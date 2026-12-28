@@ -1,4 +1,11 @@
-import {AppItem, ApprovalStatus, EduNovaSettings, EduNovaState, PaymentSubmission} from '../types';
+import {
+  AppItem,
+  ApprovalStatus,
+  EduNovaSettings,
+  EduNovaState,
+  LinkHealthResult,
+  PaymentSubmission,
+} from '../types';
 
 // Held strictly in JS memory (never written to localStorage / sessionStorage)
 let adminBearerToken = '';
@@ -22,22 +29,49 @@ export interface CloudResponse {
   state: Partial<EduNovaState> | null;
   submission?: PaymentSubmission | null;
   activeMembers?: number | null;
+  healthResults?: LinkHealthResult[];
+  checkedAt?: string;
   error?: string;
 }
+
+export type BulkSubmissionOp =
+  | 'approve'
+  | 'reject'
+  | 'block'
+  | 'unblock'
+  | 'unlockDevice'
+  | 'extend30d'
+  | 'clearExpiry'
+  | 'delete';
+
+export type BulkAppOp =
+  | 'enable'
+  | 'disable'
+  | 'feature'
+  | 'unfeature'
+  | 'setCategory'
+  | 'setBadge'
+  | 'forceProxy'
+  | 'delete';
 
 export type CloudAction =
   | {action: 'adminLogin'; passcode: string}
   | {action: 'heartbeat'; deviceId: string}
+  | {action: 'trackOpen'; appId: string}
   | {action: 'checkStatus'; phone: string}
   | {action: 'bindDevice'; id: string; deviceId: string}
   | {action: 'submitPayment'; submission: PaymentSubmission}
   | {action: 'updateSubmissionStatus'; id: string; status: ApprovalStatus}
   | {action: 'updateSubmission'; id: string; patch: Partial<PaymentSubmission>}
   | {action: 'deleteSubmission'; id: string}
+  | {action: 'bulkUpdateSubmissions'; ids: string[]; op: BulkSubmissionOp}
   | {action: 'updateSettings'; settings: Partial<EduNovaSettings>}
   | {action: 'updateApp'; id: string; app: Partial<AppItem>}
   | {action: 'addApp'; app: AppItem}
   | {action: 'deleteApp'; id: string}
+  | {action: 'bulkUpdateApps'; ids: string[]; op: BulkAppOp; value?: string}
+  | {action: 'checkLinks'; appIds?: string[]}
+  | {action: 'clearAuditLogs'}
   | {action: 'resetApps'; apps: AppItem[]}
   | {action: 'replaceAll'; state: EduNovaState};
 

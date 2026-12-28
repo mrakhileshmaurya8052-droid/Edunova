@@ -85,6 +85,49 @@ export interface PaymentSubmission {
   deviceLocked?: boolean;
   blocked?: boolean;
   adminNote?: string;
+  expiresAt?: string;
+}
+
+export type BroadcastLevel = 'info' | 'promo' | 'urgent';
+
+export interface BroadcastNotice {
+  enabled: boolean;
+  title: string;
+  message: string;
+  level: BroadcastLevel;
+  ctaLabel?: string;
+  ctaUrl?: string;
+  dismissible?: boolean;
+  updatedAt?: string;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  action: string;
+  category: 'auth' | 'members' | 'apps' | 'settings' | 'broadcast' | 'backup';
+  target?: string;
+  detail?: string;
+  at: string;
+}
+
+export interface AppStats {
+  totals: Record<string, number>;
+  daily: Record<string, number>;
+}
+
+export interface LinkHealthResult {
+  appId: string;
+  appName: string;
+  serverId: string;
+  serverLabel: string;
+  status: number;
+  ok: boolean;
+  latencyMs: number;
+  mode: 'SAFE-INNER' | 'SPA-PROXY' | 'MEDIA' | 'BLOCKED' | 'ERROR';
+  error?: string;
+  checkedAt: string;
+  urlHost?: string;
+  isDuplicate?: boolean;
 }
 
 export interface EduNovaSettings {
@@ -123,10 +166,13 @@ export interface EduNovaSettings {
   maintenanceTitle?: string;
   maintenanceMessage?: string;
   maintenanceEta?: string;
+  broadcast?: BroadcastNotice;
 }
 
 export interface EduNovaState {
   settings: EduNovaSettings;
   apps: AppItem[];
   submissions: PaymentSubmission[];
+  auditLogs?: AuditLogEntry[];
+  appStats?: AppStats;
 }

@@ -32,10 +32,199 @@ interface ResLike {
   setHeader: (name: string, value: string) => void;
 }
 
+interface AuditLogRecord {
+  id: string;
+  action: string;
+  category: 'auth' | 'members' | 'apps' | 'settings' | 'broadcast' | 'backup';
+  target?: string;
+  detail?: string;
+  at: string;
+}
+
+interface AppStatsRecord {
+  totals: Record<string, number>;
+  daily: Record<string, number>;
+}
+
 interface StoredState {
   settings: Record<string, unknown>;
   apps: Array<Record<string, unknown>>;
   submissions: Array<Record<string, unknown>>;
+  auditLogs?: AuditLogRecord[];
+  appStats?: AppStatsRecord;
+}
+
+const MAX_AUDIT_LOGS = 150;
+const MAX_DAILY_STATS = 60;
+
+function appendAudit(
+  state: StoredState,
+  entry: Omit<AuditLogRecord, 'id' | 'at'>
+): AuditLogRecord[] {
+  const prev = Array.isArray(state.auditLogs) ? state.auditLogs : [];
+  const nextEntry: AuditLogRecord = {
+    id: `log_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+    ...entry,
+    at: new Date().toISOString(),
+  };
+  return [nextEntry, ...prev].slice(0, MAX_AUDIT_LOGS);
+}
+
+function isPrivateOrLocalHostname(rawHost: string): boolean {
+  const h = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (
+    h === 'localhost' ||
+    h.endsWith('.localhost') ||
+    h.endsWith('.local') ||
+    h.endsWith('.internal') ||
+    h === 'metadata.google.internal' ||
+    h === '0.0.0.0' ||
+    h === '::' ||
+    h === '::1'
+  ) {
+    return true;
+  }
+  if (/^127\./.test(h) || /^10\./.test(h) || /^169\.254\./.test(h)) return true;
+  if (/^192\.168\./.test(h)) return true;
+  const m172 = h.match(/^172\.(\d{1,3})\./);
+  if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
+  if (/^(fc|fd|fe80)/i.test(h) && h.includes(':')) return true;
+  return false;
+}
+
+function classifyMediaHost(u: URL): boolean {
+  const host = u.hostname.toLowerCase().replace(/^www\./, '');
+  const path = u.pathname.toLowerCase();
+  if (
+    host === 'youtube.com' ||
+    host === 'm.youtube.com' ||
+    host === 'youtu.be' ||
+    host === 'youtube-nocookie.com' ||
+    host === 'vimeo.com' ||
+    host === 't.me' ||
+    host === 'telegram.me' ||
+    host === 'drive.google.com' ||
+    host === 'docs.google.com' ||
+    host === 'open.spotify.com' ||
+    host === 'canva.com'
+  ) {
+    return true;
+  }
+  return /\.(mp4|webm|m3u8|mp3|wav|ogg|m4a|pdf|png|jpe?g|webp|gif)(\?|$)/i.test(path);
+}
+
+function isFrameBlocked(headers: Headers): boolean {
+  const xfo = (headers.get('x-frame-options') || '').toUpperCase();
+  if (xfo.includes('DENY') || xfo.includes('SAMEORIGIN')) return true;
+  const csp = (headers.get('content-security-policy') || '').toLowerCase();
+  const fa = csp.match(/frame-ancestors\s+([^;]+)/);
+  if (fa?.[1]) {
+    const val = fa[1].trim();
+    if (val === "'none'" || val === "'self'" || !val.includes('*')) return true;
+  }
+  return false;
+}
+
+async function pingServerLink(
+  rawUrl: string
+): Promise<{
+  status: number;
+  ok: boolean;
+  latencyMs: number;
+  mode: 'SAFE-INNER' | 'SPA-PROXY' | 'MEDIA' | 'BLOCKED' | 'ERROR';
+  error?: string;
+  urlHost?: string;
+}> {
+  const start = Date.now();
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return {status: 0, ok: false, latencyMs: 0, mode: 'ERROR', error: 'Invalid URL'};
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return {
+      status: 0,
+      ok: false,
+      latencyMs: 0,
+      mode: 'BLOCKED',
+      error: 'Unsupported protocol',
+      urlHost: parsed.hostname,
+    };
+  }
+  if (isPrivateOrLocalHostname(parsed.hostname)) {
+    return {
+      status: 0,
+      ok: false,
+      latencyMs: 0,
+      mode: 'BLOCKED',
+      error: 'Blocked internal host',
+      urlHost: parsed.hostname,
+    };
+  }
+  if (classifyMediaHost(parsed)) {
+    return {
+      status: 200,
+      ok: true,
+      latencyMs: Math.max(1, Date.now() - start),
+      mode: 'MEDIA',
+      urlHost: parsed.hostname,
+    };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5500);
+  try {
+    let resp = await fetch(parsed.toString(), {
+      method: 'HEAD',
+      redirect: 'follow',
+      signal: controller.signal,
+      headers: {
+        'user-agent':
+          'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36',
+      },
+    });
+    if (resp.status === 405 || resp.status === 403 || resp.status === 400) {
+      resp = await fetch(parsed.toString(), {
+        method: 'GET',
+        redirect: 'follow',
+        signal: controller.signal,
+        headers: {
+          'user-agent':
+            'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36',
+        },
+      });
+    }
+    const latencyMs = Date.now() - start;
+    const mode = isFrameBlocked(resp.headers) ? 'SPA-PROXY' : 'SAFE-INNER';
+    const ok = resp.status >= 200 && resp.status < 400;
+    return {
+      status: resp.status,
+      ok: ok || (resp.status === 403 && mode === 'SAFE-INNER'),
+      latencyMs,
+      mode,
+      urlHost: parsed.hostname,
+      error: !ok ? `HTTP ${resp.status}` : undefined,
+    };
+  } catch (err) {
+    const latencyMs = Date.now() - start;
+    const msg =
+      err instanceof Error
+        ? err.name === 'AbortError'
+          ? 'Timeout (>5.5s)'
+          : err.message.slice(0, 60)
+        : 'Unreachable';
+    return {
+      status: 0,
+      ok: false,
+      latencyMs,
+      mode: 'ERROR',
+      urlHost: parsed.hostname,
+      error: msg,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function headerValue(
@@ -187,7 +376,7 @@ function sanitizeStateForPublic(state: StoredState | null): StoredState | null {
   return {
     settings: safeSettings,
     apps: safeApps,
-    // Do not dump other students' screenshots or phone numbers publicly
+    // Do not dump other students' screenshots, phone numbers, audit logs, or analytics publicly
     submissions: [],
   };
 }
@@ -246,6 +435,22 @@ function safeParseObject(raw: unknown): StoredState | null {
       obj.settings && typeof obj.settings === 'object' ? obj.settings : {},
     apps: Array.isArray(obj.apps) ? obj.apps : [],
     submissions: Array.isArray(obj.submissions) ? obj.submissions : [],
+    auditLogs: Array.isArray(obj.auditLogs) ? obj.auditLogs : [],
+    appStats:
+      obj.appStats &&
+      typeof obj.appStats === 'object' &&
+      !Array.isArray(obj.appStats)
+        ? {
+            totals:
+              obj.appStats.totals && typeof obj.appStats.totals === 'object'
+                ? obj.appStats.totals
+                : {},
+            daily:
+              obj.appStats.daily && typeof obj.appStats.daily === 'object'
+                ? obj.appStats.daily
+                : {},
+          }
+        : {totals: {}, daily: {}},
   };
 }
 
@@ -405,11 +610,53 @@ export default async function handler(req: ReqLike, res: ResLike) {
           return;
         }
         const token = signAdminToken();
+        if (existing) {
+          const updated: StoredState = {
+            ...existing,
+            auditLogs: appendAudit(existing, {
+              action: 'Admin Login',
+              category: 'auth',
+              detail: 'Verified passcode session started',
+            }),
+          };
+          await redisSet(config, STATE_KEY, updated);
+          res.status(200).json({configured: true, token, state: updated});
+          return;
+        }
         res.status(200).json({
           configured: true,
           token,
           state: existing,
         });
+        return;
+      }
+
+      // Public privacy-safe app open counter (validates appId exists)
+      if (body.action === 'trackOpen') {
+        const appId = typeof (body as {appId?: unknown}).appId === 'string'
+          ? (body as {appId: string}).appId.trim()
+          : '';
+        if (appId) {
+          const existing = await redisGet(config, STATE_KEY);
+          if (existing && existing.apps.some((a) => a.id === appId)) {
+            const today = new Date().toISOString().slice(0, 10);
+            const prevStats = existing.appStats ?? {totals: {}, daily: {}};
+            const nextTotals = {...(prevStats.totals || {})};
+            nextTotals[appId] = (Number(nextTotals[appId]) || 0) + 1;
+            const nextDaily = {...(prevStats.daily || {})};
+            nextDaily[today] = (Number(nextDaily[today]) || 0) + 1;
+            const dayKeys = Object.keys(nextDaily).sort();
+            while (dayKeys.length > MAX_DAILY_STATS) {
+              const oldest = dayKeys.shift();
+              if (oldest) delete nextDaily[oldest];
+            }
+            await redisSet(config, STATE_KEY, {
+              ...existing,
+              appStats: {totals: nextTotals, daily: nextDaily},
+            });
+          }
+        }
+        res.status(200).json({configured: true, ok: true});
         return;
       }
 
@@ -570,6 +817,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
       switch (body.action) {
         case 'updateSubmissionStatus': {
           if (body.id && body.status) {
+            const targetSub = existing.submissions.find((s) => s.id === body.id);
             next = {
               ...existing,
               submissions: existing.submissions.map((s) =>
@@ -577,46 +825,134 @@ export default async function handler(req: ReqLike, res: ResLike) {
                   ? {...s, status: body.status, reviewedAt: new Date().toISOString()}
                   : s
               ),
+              auditLogs: appendAudit(existing, {
+                action: `Member ${body.status}`,
+                category: 'members',
+                target: String(targetSub?.name || targetSub?.phone || body.id),
+                detail: `Status changed to ${body.status}`,
+              }),
             };
           }
           break;
         }
         case 'updateSubmission': {
           if (body.id && body.patch && typeof body.patch === 'object') {
+            const targetSub = existing.submissions.find((s) => s.id === body.id);
             next = {
               ...existing,
               submissions: existing.submissions.map((s) =>
                 s.id === body.id ? {...s, ...body.patch} : s
               ),
+              auditLogs: appendAudit(existing, {
+                action: 'Member Updated',
+                category: 'members',
+                target: String(targetSub?.name || targetSub?.phone || body.id),
+                detail: `Fields: ${Object.keys(body.patch).join(', ')}`,
+              }),
             };
           }
           break;
         }
         case 'deleteSubmission': {
           if (body.id) {
+            const targetSub = existing.submissions.find((s) => s.id === body.id);
             next = {
               ...existing,
               submissions: existing.submissions.filter((s) => s.id !== body.id),
+              auditLogs: appendAudit(existing, {
+                action: 'Member Deleted',
+                category: 'members',
+                target: String(targetSub?.name || targetSub?.phone || body.id),
+              }),
+            };
+          }
+          break;
+        }
+        case 'bulkUpdateSubmissions': {
+          const b = body as {ids?: unknown; op?: unknown};
+          const idSet = new Set(
+            Array.isArray(b.ids) ? b.ids.filter((x): x is string => typeof x === 'string') : []
+          );
+          const op = typeof b.op === 'string' ? b.op : '';
+          if (idSet.size > 0 && op) {
+            const nowIso = new Date().toISOString();
+            const plus30d = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+            let nextSubs = existing.submissions;
+            if (op === 'delete') {
+              nextSubs = existing.submissions.filter((s) => !idSet.has(String(s.id)));
+            } else {
+              nextSubs = existing.submissions.map((s) => {
+                if (!idSet.has(String(s.id))) return s;
+                switch (op) {
+                  case 'approve':
+                    return {...s, status: 'approved', blocked: false, reviewedAt: nowIso};
+                  case 'reject':
+                    return {...s, status: 'rejected', reviewedAt: nowIso};
+                  case 'block':
+                    return {...s, blocked: true};
+                  case 'unblock':
+                    return {...s, blocked: false};
+                  case 'unlockDevice':
+                    return {...s, deviceId: '', deviceLabel: '', deviceLocked: false};
+                  case 'extend30d': {
+                    const currentExp =
+                      typeof s.expiresAt === 'string' ? Date.parse(s.expiresAt) : 0;
+                    const base = currentExp > Date.now() ? currentExp : Date.now();
+                    return {
+                      ...s,
+                      expiresAt: new Date(base + 30 * 24 * 60 * 60 * 1000).toISOString(),
+                    };
+                  }
+                  case 'clearExpiry':
+                    return {...s, expiresAt: ''};
+                  default:
+                    return s;
+                }
+              });
+            }
+            next = {
+              ...existing,
+              submissions: nextSubs,
+              auditLogs: appendAudit(existing, {
+                action: `Bulk Members: ${op}`,
+                category: 'members',
+                target: `${idSet.size} members`,
+                detail: op === 'extend30d' ? `Extended to ${plus30d.slice(0, 10)}` : undefined,
+              }),
             };
           }
           break;
         }
         case 'updateSettings': {
           if (body.settings) {
+            const keys = Object.keys(body.settings);
+            const isBroadcast = keys.length === 1 && keys[0] === 'broadcast';
             next = {
               ...existing,
               settings: {...existing.settings, ...body.settings},
+              auditLogs: appendAudit(existing, {
+                action: isBroadcast ? 'Broadcast Updated' : 'Settings Updated',
+                category: isBroadcast ? 'broadcast' : 'settings',
+                detail: `Changed: ${keys.slice(0, 5).join(', ')}${keys.length > 5 ? ` +${keys.length - 5}` : ''}`,
+              }),
             };
           }
           break;
         }
         case 'updateApp': {
           if (body.id && body.app) {
+            const targetApp = existing.apps.find((a) => a.id === body.id);
             next = {
               ...existing,
               apps: existing.apps.map((a) =>
                 a.id === body.id ? {...a, ...body.app} : a
               ),
+              auditLogs: appendAudit(existing, {
+                action: 'App Updated',
+                category: 'apps',
+                target: String((body.app as Record<string, unknown>).name || targetApp?.name || body.id),
+                detail: `Fields: ${Object.keys(body.app).slice(0, 5).join(', ')}`,
+              }),
             };
           }
           break;
@@ -627,28 +963,203 @@ export default async function handler(req: ReqLike, res: ResLike) {
             const filteredApps = appId
               ? existing.apps.filter((a) => a.id !== appId)
               : existing.apps;
-            next = {...existing, apps: [...filteredApps, body.app]};
+            next = {
+              ...existing,
+              apps: [...filteredApps, body.app],
+              auditLogs: appendAudit(existing, {
+                action: 'App Added',
+                category: 'apps',
+                target: String((body.app as Record<string, unknown>).name || appId || 'New App'),
+                detail: String((body.app as Record<string, unknown>).category || 'Apps'),
+              }),
+            };
           }
           break;
         }
         case 'deleteApp': {
           if (body.id) {
+            const targetApp = existing.apps.find((a) => a.id === body.id);
             next = {
               ...existing,
               apps: existing.apps.filter((a) => a.id !== body.id),
+              auditLogs: appendAudit(existing, {
+                action: 'App Deleted',
+                category: 'apps',
+                target: String(targetApp?.name || body.id),
+              }),
             };
           }
           break;
         }
+        case 'bulkUpdateApps': {
+          const b = body as {ids?: unknown; op?: unknown; value?: unknown};
+          const idSet = new Set(
+            Array.isArray(b.ids) ? b.ids.filter((x): x is string => typeof x === 'string') : []
+          );
+          const op = typeof b.op === 'string' ? b.op : '';
+          const value = typeof b.value === 'string' ? b.value.trim() : '';
+          if (idSet.size > 0 && op) {
+            let nextApps = existing.apps;
+            if (op === 'delete') {
+              nextApps = existing.apps.filter((a) => !idSet.has(String(a.id)));
+            } else {
+              nextApps = existing.apps.map((a) => {
+                if (!idSet.has(String(a.id))) return a;
+                switch (op) {
+                  case 'enable':
+                    return {...a, enabled: true};
+                  case 'disable':
+                    return {...a, enabled: false};
+                  case 'feature':
+                    return {...a, featured: true};
+                  case 'unfeature':
+                    return {...a, featured: false};
+                  case 'setCategory':
+                    return value ? {...a, category: value} : a;
+                  case 'setBadge':
+                    return {...a, badgeText: value};
+                  case 'forceProxy':
+                    return {...a, viewerMode: 'proxy', useProxy: true};
+                  default:
+                    return a;
+                }
+              });
+            }
+            next = {
+              ...existing,
+              apps: nextApps,
+              auditLogs: appendAudit(existing, {
+                action: `Bulk Apps: ${op}`,
+                category: 'apps',
+                target: `${idSet.size} apps`,
+                detail: value || undefined,
+              }),
+            };
+          }
+          break;
+        }
+        case 'checkLinks': {
+          const b = body as {appIds?: unknown};
+          const filterIds =
+            Array.isArray(b.appIds) && b.appIds.length > 0
+              ? new Set(b.appIds.filter((x): x is string => typeof x === 'string'))
+              : null;
+          const targetApps = filterIds
+            ? existing.apps.filter((a) => filterIds.has(String(a.id)))
+            : existing.apps;
+          const jobs: Array<{
+            appId: string;
+            appName: string;
+            serverId: string;
+            serverLabel: string;
+            url: string;
+          }> = [];
+          const urlCount = new Map<string, number>();
+          for (const app of targetApps) {
+            const appId = String(app.id || '');
+            const appName = String(app.name || appId);
+            const servers = Array.isArray(app.servers) && app.servers.length > 0
+              ? app.servers
+              : app.url
+                ? [{id: 'srv-1', label: 'Server', url: String(app.url)}]
+                : [];
+            for (const s of servers) {
+              const srv = (s ?? {}) as Record<string, unknown>;
+              const url = String(srv.url || '').trim();
+              if (!url) continue;
+              const norm = url.toLowerCase().replace(/\/+$/, '');
+              urlCount.set(norm, (urlCount.get(norm) || 0) + 1);
+              jobs.push({
+                appId,
+                appName,
+                serverId: String(srv.id || 'srv-1'),
+                serverLabel: String(srv.label || 'Server'),
+                url,
+              });
+            }
+          }
+          const checkedAt = new Date().toISOString();
+          const results: Array<Record<string, unknown>> = [];
+          const CONCURRENCY = 6;
+          for (let i = 0; i < jobs.length; i += CONCURRENCY) {
+            const slice = jobs.slice(i, i + CONCURRENCY);
+            const batch = await Promise.all(
+              slice.map(async (job) => {
+                const resPing = await pingServerLink(job.url);
+                const norm = job.url.toLowerCase().replace(/\/+$/, '');
+                return {
+                  appId: job.appId,
+                  appName: job.appName,
+                  serverId: job.serverId,
+                  serverLabel: job.serverLabel,
+                  status: resPing.status,
+                  ok: resPing.ok,
+                  latencyMs: resPing.latencyMs,
+                  mode: resPing.mode,
+                  error: resPing.error,
+                  urlHost: resPing.urlHost,
+                  isDuplicate: (urlCount.get(norm) || 0) > 1,
+                  checkedAt,
+                };
+              })
+            );
+            results.push(...batch);
+          }
+          const loggedState: StoredState = {
+            ...existing,
+            auditLogs: appendAudit(existing, {
+              action: 'Link Health Scan',
+              category: 'apps',
+              target: `${results.length} servers`,
+              detail: `${results.filter((r) => r.ok).length} healthy / ${results.filter((r) => !r.ok).length} issues`,
+            }),
+          };
+          await redisSet(config, STATE_KEY, loggedState);
+          res.status(200).json({
+            configured: true,
+            healthResults: results,
+            checkedAt,
+            state: loggedState,
+          });
+          return;
+        }
+        case 'clearAuditLogs': {
+          next = {
+            ...existing,
+            auditLogs: appendAudit({...existing, auditLogs: []}, {
+              action: 'Audit Log Cleared',
+              category: 'backup',
+              detail: 'History reset by admin',
+            }),
+          };
+          break;
+        }
         case 'resetApps': {
           if (Array.isArray(body.apps)) {
-            next = {...existing, apps: body.apps};
+            next = {
+              ...existing,
+              apps: body.apps,
+              auditLogs: appendAudit(existing, {
+                action: 'Apps Reset to Default',
+                category: 'backup',
+                target: `${body.apps.length} default apps`,
+              }),
+            };
           }
           break;
         }
         case 'replaceAll': {
           const parsedIncoming = safeParseObject(body.state);
-          if (parsedIncoming) next = parsedIncoming;
+          if (parsedIncoming) {
+            next = {
+              ...parsedIncoming,
+              auditLogs: appendAudit(parsedIncoming, {
+                action: 'Backup Restored',
+                category: 'backup',
+                detail: `${parsedIncoming.apps.length} apps, ${parsedIncoming.submissions.length} members`,
+              }),
+            };
+          }
           break;
         }
         default: {

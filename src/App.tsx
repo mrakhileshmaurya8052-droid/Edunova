@@ -30,6 +30,8 @@ export default function App() {
     settings,
     apps,
     submissions,
+    auditLogs,
+    appStats,
     session,
     currentSubmission,
     activeMembers,
@@ -48,6 +50,11 @@ export default function App() {
     bulkUnblockAll,
     bulkSetCategoryBadge,
     bulkSetAppsEnabled,
+    bulkUpdateSubmissions,
+    bulkUpdateApps,
+    checkLinksHealth,
+    clearAuditLogs,
+    trackAppOpen,
     resetSubmission,
     selectSubmission,
     updateSubmissionStatus,
@@ -161,6 +168,12 @@ export default function App() {
         onResetApps={resetAppsToDefault}
         onUpdateSubmissionStatus={updateSubmissionStatus}
         onDeleteSubmission={deleteSubmission}
+        auditLogs={auditLogs}
+        appStats={appStats}
+        onBulkUpdateSubmissions={bulkUpdateSubmissions}
+        onBulkUpdateApps={bulkUpdateApps}
+        onScanLinks={checkLinksHealth}
+        onClearAuditLogs={clearAuditLogs}
       />
     );
   }
@@ -326,6 +339,7 @@ export default function App() {
           onSelectServer={(server) => {
             const target = serverPickerApp;
             setServerPickerApp(null);
+            trackAppOpen(target.id);
             setActiveViewer({app: target, server});
           }}
           onClose={() => setServerPickerApp(null)}

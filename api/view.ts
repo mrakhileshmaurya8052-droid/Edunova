@@ -716,10 +716,21 @@ function resolveDirectMedia(rawUrl: string): ServerMediaMatch | null {
         )}?rel=0&modestbranding=1&autoplay=1&playsinline=1${startParam}`,
       };
     }
+    if (parsed.pathname === '/results') {
+      const q = parsed.searchParams.get('search_query');
+      if (q) {
+        return {
+          kind: 'embed',
+          src: `https://www.youtube-nocookie.com/embed?listType=search&list=${encodeURIComponent(
+            q
+          )}`,
+        };
+      }
+    }
     if (parsed.pathname === '/' || parsed.pathname === '') {
       return {
         kind: 'embed',
-        src: 'https://www.youtube-nocookie.com',
+        src: 'https://www.youtube-nocookie.com/embed?listType=search&list=study+classes+india',
       };
     }
   }
@@ -856,12 +867,49 @@ function resolveDirectMedia(rawUrl: string): ServerMediaMatch | null {
   return null;
 }
 
+function renderSafeInnerFrameHtml(
+  targetUrl: string,
+  blockSocialLinks: boolean
+): string {
+  const safeSrc = escapeHtmlAttr(targetUrl);
+  // Strict sandbox WITHOUT allow-popups or allow-top-navigation keeps Telegram/WhatsApp
+  // links locked inside while allowing the student's browser IP to pass datacenter WAF checks.
+  const sandbox = blockSocialLinks
+    ? 'allow-scripts allow-same-origin allow-forms allow-presentation allow-downloads allow-modals'
+    : 'allow-scripts allow-same-origin allow-forms allow-presentation allow-downloads allow-modals allow-popups';
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<style>html,body,iframe{margin:0;width:100%;height:100%;border:0;background:#090806}</style>
+</head><body><iframe src="${safeSrc}" sandbox="${sandbox}" allow="autoplay; fullscreen; picture-in-picture; encrypted-media; clipboard-write" allowfullscreen referrerpolicy="no-referrer"></iframe></body></html>`;
+}
+
+function isFrameBlockedByHeaders(headers: Headers): boolean {
+  const xfo = (headers.get('x-frame-options') || '').toUpperCase();
+  if (xfo.includes('DENY') || xfo.includes('SAMEORIGIN')) return true;
+  const csp = (headers.get('content-security-policy') || '').toLowerCase();
+  const faMatch = csp.match(/frame-ancestors\s+([^;]+)/);
+  if (faMatch?.[1]) {
+    const val = faMatch[1].trim();
+    if (val === "'none'" || val === "'self'") return true;
+    if (!val.includes('*')) return true;
+  }
+  return false;
+}
+
 function renderMediaPlayerHtml(media: ServerMediaMatch): string {
   const safeSrc = escapeHtmlAttr(media.src);
   if (media.kind === 'telegram') {
+    let handle = 'Official Channel';
+    try {
+      const u = new URL(media.src);
+      const seg = u.pathname.split('/').filter(Boolean)[0];
+      if (seg) handle = seg.startsWith('@') ? seg : `@${seg}`;
+    } catch {
+      // Keep default label
+    }
+    const safeHandle = escapeHtmlAttr(handle);
     return `<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
-<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#090806;color:#f8fafc;font-family:system-ui,-apple-system,sans-serif;padding:24px;text-align:center}.card{max-width:360px;width:100%;background:#14120e;border:1px solid rgba(251,191,36,.35);border-radius:24px;padding:28px 22px}h1{font-size:18px;margin:0 0 8px;color:#fde68a}p{font-size:13px;color:#cbd5e1;line-height:1.5;margin:0 0 20px}a{display:inline-flex;align-items:center;justify-content:center;min-height:46px;padding:0 24px;border-radius:999px;background:linear-gradient(90deg,#f59e0b,#ea580c);color:#090806;font-weight:800;font-size:13px;text-decoration:none}</style>
-</head><body><div class="card"><h1>Official Telegram Channel</h1><p>Tap below to open this verified Telegram channel directly.</p><a href="${safeSrc}" target="_blank" rel="noopener noreferrer">Open in Telegram</a></div></body></html>`;
+<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#090806;color:#f8fafc;font-family:system-ui,-apple-system,sans-serif;padding:24px;text-align:center}.card{max-width:360px;width:100%;background:#14120e;border:1px solid rgba(251,191,36,.35);border-radius:24px;padding:28px 22px}h1{font-size:18px;margin:0 0 8px;color:#fde68a}p{font-size:13px;color:#cbd5e1;line-height:1.5;margin:0 0 18px}.handle{display:inline-block;padding:8px 14px;border-radius:12px;background:#090806;border:1px solid rgba(251,191,36,.28);color:#fcd34d;font-family:monospace;font-size:13px;font-weight:700;margin-bottom:16px}button{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:0 24px;border-radius:999px;border:0;background:linear-gradient(90deg,#f59e0b,#ea580c);color:#090806;font-weight:800;font-size:13px;cursor:pointer}</style>
+</head><body><div class="card"><h1>Official Telegram Desk</h1><p>Copy the verified Telegram handle below and search inside Telegram.</p><div class="handle">${safeHandle}</div><br/><button id="cb" type="button">Copy Handle</button></div><script>document.getElementById('cb').onclick=function(){var b=this;try{navigator.clipboard.writeText(${escapeScriptJson(handle)}).then(function(){b.textContent='Copied!';}).catch(function(){b.textContent=${escapeScriptJson(handle)};});}catch(e){b.textContent=${escapeScriptJson(handle)};}};</script></body></html>`;
   }
   if (media.kind === 'image') {
     return `<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
@@ -883,7 +931,7 @@ function renderMediaPlayerHtml(media: ServerMediaMatch): string {
 <style>html,body{margin:0;height:100%;background:#000}video{width:100%;height:100%;object-fit:contain}</style>
 <script src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js"></script>
 </head><body><video id="v" controls autoplay playsinline controlslist="nodownload"></video>
-<script>(function(){var v=document.getElementById('v'),s=${escapeScriptJson(media.src)};if(v.canPlayType('application/vnd.apple.mpegurl')){v.src=s;}else if(window.Hls&&Hls.isSupported()){var h=new Hls({enableWorker:true,lowLatencyMode:true});h.loadSource(s);h.attachMedia(v);h.on(Hls.Events.MANIFEST_PARSED,function(){v.play().catch(function(){});});}else{v.src=s;}})();</script>
+<script>(function(){var v=document.getElementById('v'),s=${escapeScriptJson(media.src)};if(v.canPlayType('application/vnd.apple.mpegurl')){v.src=s;}else if(window.Hls&&Hls.isSupported()){var h=new Hls({enableWorker:false,lowLatencyMode:true});h.loadSource(s);h.attachMedia(v);h.on(Hls.Events.MANIFEST_PARSED,function(){v.play().catch(function(){});});}else{v.src=s;}})();</script>
 </body></html>`;
   }
   if (media.kind === 'pdf') {
@@ -998,6 +1046,14 @@ function buildSpaRuntimeSnippet(
           }
         };
       } catch(e){}
+    }
+  } catch(e){}
+
+  // 3b. Silent serviceWorker guard inside sandboxed viewer
+  try {
+    if (navigator.serviceWorker) {
+      navigator.serviceWorker.register = function(){ return Promise.reject(new Error('disabled')); };
+      navigator.serviceWorker.getRegistrations = function(){ return Promise.resolve([]); };
     }
   } catch(e){}
 
@@ -1699,6 +1755,9 @@ export default async function handler(req: ReqLike, res: ResLike) {
     const directMedia = resolveDirectMedia(effectiveTargetUrl);
     if (directMedia) {
       applySecurityHeaders(res, 'no-store');
+      if (directMedia.kind === 'embed') {
+        res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+      }
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.status(200).send(renderMediaPlayerHtml(directMedia));
       return;
@@ -1717,9 +1776,40 @@ export default async function handler(req: ReqLike, res: ResLike) {
       }
     }
 
-    // 4. Fetch HTML / document from target
-    const {response, finalUrl} = await fetchWithSafeRedirects(effectiveTargetUrl);
+    // 4. Fetch HTML / document from target (validate public destination strictly BEFORE fallback)
+    await assertSafePublicUrl(effectiveTargetUrl);
+    let response: Response;
+    let finalUrl: URL;
+    try {
+      const fetched = await fetchWithSafeRedirects(effectiveTargetUrl);
+      response = fetched.response;
+      finalUrl = fetched.finalUrl;
+    } catch {
+      // Upstream unreachable from cloud IP (e.g. gov TLS/geo block like ncert.nic.in):
+      // fall back to strict sandboxed inner iframe so the student's browser loads it directly
+      // while keeping raw URLs completely hidden from the store UI.
+      applySecurityHeaders(res, 'no-store');
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res
+        .status(200)
+        .send(renderSafeInnerFrameHtml(effectiveTargetUrl, blockSocialLinks));
+      return;
+    }
     const contentType = (response.headers.get('content-type') || '').toLowerCase();
+
+    // Auto-fallback for WAF/bot challenges (e.g. AWS WAF / Cloudflare 403/429/503) when
+    // the target permits framing (no X-Frame-Options: DENY/SAMEORIGIN).
+    if (
+      (response.status === 403 || response.status === 429 || response.status === 503) &&
+      !isFrameBlockedByHeaders(response.headers)
+    ) {
+      applySecurityHeaders(res, 'no-store');
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res
+        .status(200)
+        .send(renderSafeInnerFrameHtml(finalUrl.toString(), blockSocialLinks));
+      return;
+    }
 
     // Handle streaming / media content types dynamically (even without file extension)
     if (

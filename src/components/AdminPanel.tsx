@@ -433,10 +433,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       url: item.url || normalizedServers[0]?.url || '',
       servers: normalizedServers,
       openType: 'webview',
-      viewerMode: item.viewerMode || (item.useProxy === false ? 'direct' : 'proxy'),
+      viewerMode: 'proxy',
       cardStyle:
         item.cardStyle || ((item.category || 'Apps') === 'Apps' ? 'icon' : 'thumbnail'),
-      useProxy: item.useProxy !== false,
+      useProxy: true,
       badgeText: item.badgeText || 'FREE',
       iconKey: item.iconKey || 'custom',
       logoDataUrl: item.logoDataUrl,
@@ -474,7 +474,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       url: primaryUrl,
       servers: cleanServers.length > 0 ? cleanServers : [{id: 'srv-1', label: 'Server', url: primaryUrl}],
       openType: 'webview',
-      useProxy: appForm.viewerMode === 'proxy' || appForm.viewerMode === 'pdf',
+      viewerMode: 'proxy',
+      useProxy: true,
     };
 
     if (editingAppId) {
@@ -1483,10 +1484,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       }
                       className="w-full min-h-[42px] rounded-xl bg-black/60 border border-white/15 px-3 text-xs font-bold text-white outline-none"
                     >
-                      <option value="proxy">Hidden Proxy (Blocks TG/WA)</option>
-                      <option value="direct">Direct Hidden Frame</option>
-                      <option value="video">Video / Stream Player</option>
-                      <option value="pdf">PDF Reader</option>
+                      <option value="proxy">Auto Hidden (All Links — Recommended)</option>
+                      <option value="video">Video / Stream (Auto Hidden)</option>
+                      <option value="pdf">PDF Reader (Auto Hidden)</option>
+                      <option value="direct">Website (Auto Hidden)</option>
                     </select>
                   </label>
 
@@ -1805,8 +1806,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         </div>
                         <p className="text-[11px] text-slate-400 truncate mt-0.5">
                           {item.category || 'Apps'} • {srvCount}{' '}
-                          {srvCount === 1 ? 'Server' : 'Servers'} •{' '}
-                          {item.cardStyle === 'icon' ? 'Icon' : 'Thumbnail'}
+                          {srvCount === 1 ? 'Server' : 'Servers'} • Auto Hidden
                         </p>
                       </div>
                     </div>

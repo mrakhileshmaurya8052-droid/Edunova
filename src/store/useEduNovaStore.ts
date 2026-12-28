@@ -39,8 +39,7 @@ function normalizeAppItem(app: AppItem, idx: number): AppItem {
   const category = app.category || 'Apps';
   const cardStyle =
     app.cardStyle || (category === 'Apps' ? 'icon' : 'thumbnail');
-  const viewerMode =
-    app.viewerMode || (app.useProxy === false ? 'direct' : 'proxy');
+  const viewerMode = 'proxy';
   const servers =
     Array.isArray(app.servers) && app.servers.length > 0
       ? app.servers.filter(
@@ -59,7 +58,7 @@ function normalizeAppItem(app: AppItem, idx: number): AppItem {
     category,
     cardStyle,
     viewerMode,
-    useProxy: viewerMode === 'proxy' || viewerMode === 'pdf',
+    useProxy: true,
     enabled: app.enabled !== false,
     sortOrder: typeof app.sortOrder === 'number' ? app.sortOrder : (idx + 1) * 10,
   };

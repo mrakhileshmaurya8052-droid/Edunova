@@ -97,14 +97,14 @@ interface AdminPanelProps {
     name: string,
     phone: string,
     customDeviceId?: string
-  ) => Promise<void>;
-  onBulkApprovePending: () => Promise<void>;
-  onBulkUnlockAllDevices: () => Promise<void>;
-  onBulkUnblockAll: () => Promise<void>;
+  ) => Promise<boolean>;
+  onBulkApprovePending: () => Promise<boolean>;
+  onBulkUnlockAllDevices: () => Promise<boolean>;
+  onBulkUnblockAll: () => Promise<boolean>;
   onBulkSetCategoryBadge: (category: string, badgeText: string) => Promise<void>;
   onBulkSetAppsEnabled: (category: string, enabled: boolean) => Promise<void>;
-  onUpdateSubmission: (id: string, patch: Partial<PaymentSubmission>) => void;
-  onResetDeviceLock: (id: string) => void;
+  onUpdateSubmission: (id: string, patch: Partial<PaymentSubmission>) => Promise<boolean>;
+  onResetDeviceLock: (id: string) => Promise<boolean>;
   onExportBackup: () => string;
   onImportBackup: (raw: string) => Promise<boolean>;
   onFactoryReset: () => Promise<void>;
@@ -116,7 +116,7 @@ interface AdminPanelProps {
   onMoveAppOrder: (id: string, direction: 'up' | 'down') => void;
   onDeleteApp: (id: string) => void;
   onResetApps: () => void;
-  onUpdateSubmissionStatus: (id: string, status: ApprovalStatus) => void;
+  onUpdateSubmissionStatus: (id: string, status: ApprovalStatus) => Promise<boolean>;
   onDeleteSubmission: (id: string) => void;
   auditLogs?: AuditLogEntry[];
   appStats?: AppStats;
@@ -311,32 +311,28 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       return;
     }
 
-    // Try server-side verification first (issues signed in-memory Bearer token)
     const cloudRes = await postCloudAction({
       action: 'adminLogin',
       passcode: entered,
     });
-    if (cloudRes.configured) {
-      if (!cloudRes.token) {
-        setAuthError(cloudRes.error || 'Galat Admin Passcode.');
-        return;
-      }
-      setAdminBearerToken(cloudRes.token);
-      setAuthError('');
-      await onRefresh();
-      setDraft(settings);
-      setAuthenticated(true);
+    if (!cloudRes.configured) {
+      setAuthError(
+        cloudRes.error || 'Server se connect nahi ho paya. Kripya Retry karein.'
+      );
       return;
     }
-
-    // Local preview fallback when cloud Redis isn't attached
-    const expected = (settings.adminCode || 'Shivkumari872@').trim();
-    if (entered !== expected) {
-      setAuthError('Galat Admin Passcode.');
+    if (!cloudRes.token) {
+      setAuthError(cloudRes.error || 'Galat Admin Passcode.');
       return;
     }
+    setAdminBearerToken(cloudRes.token);
     setAuthError('');
-    setDraft(settings);
+    await onRefresh();
+    if (cloudRes.state?.settings) {
+      setDraft((prev) => ({...prev, ...cloudRes.state!.settings}));
+    } else {
+      setDraft(settings);
+    }
     setAuthenticated(true);
   };
 
@@ -562,7 +558,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       showToast('Sahi 10-digit mobile number daalein.');
       return;
     }
-    await onManualApprove(quickName.trim() || 'VIP Student', digits, quickDevice.trim());
+    const ok = await onManualApprove(
+      quickName.trim() || 'VIP Student',
+      digits,
+      quickDevice.trim()
+    );
+    if (!ok) {
+      showToast('Approve failed. Please retry / re-login.');
+      return;
+    }
     setQuickName('');
     setQuickPhone('');
     setQuickDevice('');
@@ -1028,9 +1032,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   </h2>
                   <button
                     type="button"
-                    onClick={() => {
-                      void onBulkApprovePending();
-                      showToast('All pending approved!');
+                    onClick={async () => {
+                      const ok = await onBulkApprovePending();
+                      showToast(
+                        ok
+                          ? 'All pending approved!'
+                          : 'Approve failed. Please retry.'
+                      );
                     }}
                     className="min-h-[32px] px-3 rounded-full bg-emerald-500 text-slate-950 text-xs font-extrabold flex items-center gap-1 cursor-pointer"
                   >
@@ -1055,9 +1063,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       <div className="flex items-center gap-1.5 shrink-0">
                         <button
                           type="button"
-                          onClick={() => {
-                            onUpdateSubmissionStatus(s.id, 'approved');
-                            showToast(`${s.name} approved!`);
+                          onClick={async () => {
+                            const ok = await onUpdateSubmissionStatus(
+                              s.id,
+                              'approved'
+                            );
+                            showToast(
+                              ok
+                                ? `${s.name} approved!`
+                                : 'Approve failed. Please retry.'
+                            );
                           }}
                           className="w-9 h-9 rounded-xl bg-emerald-500 text-slate-950 flex items-center justify-center cursor-pointer"
                           title="Approve"
@@ -1066,9 +1081,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() => {
-                            onUpdateSubmissionStatus(s.id, 'rejected');
-                            showToast(`${s.name} rejected.`);
+                          onClick={async () => {
+                            const ok = await onUpdateSubmissionStatus(
+                              s.id,
+                              'rejected'
+                            );
+                            showToast(
+                              ok
+                                ? `${s.name} rejected.`
+                                : 'Reject failed. Please retry.'
+                            );
                           }}
                           className="w-9 h-9 rounded-xl bg-rose-500/25 text-rose-200 flex items-center justify-center cursor-pointer"
                           title="Reject"
@@ -1134,9 +1156,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  void onBulkApprovePending();
-                  showToast('All pending members approved!');
+                onClick={async () => {
+                  const ok = await onBulkApprovePending();
+                  showToast(
+                    ok
+                      ? 'All pending members approved!'
+                      : 'Approve failed. Please retry.'
+                  );
                 }}
                 className="min-h-[36px] px-3 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-xs font-bold text-emerald-200 flex items-center gap-1.5 cursor-pointer"
               >
@@ -1145,9 +1171,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  void onBulkUnlockAllDevices();
-                  showToast('All device locks cleared!');
+                onClick={async () => {
+                  const ok = await onBulkUnlockAllDevices();
+                  showToast(
+                    ok
+                      ? 'All device locks cleared!'
+                      : 'Device reset failed. Please retry.'
+                  );
                 }}
                 className="min-h-[36px] px-3 rounded-full bg-sky-500/20 border border-sky-400/40 text-xs font-bold text-sky-200 flex items-center gap-1.5 cursor-pointer"
               >
@@ -1156,9 +1186,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  void onBulkUnblockAll();
-                  showToast('All members unblocked!');
+                onClick={async () => {
+                  const ok = await onBulkUnblockAll();
+                  showToast(
+                    ok
+                      ? 'All members unblocked!'
+                      : 'Unblock failed. Please retry.'
+                  );
                 }}
                 className="min-h-[36px] px-3 rounded-full bg-amber-500/18 border border-amber-400/35 text-xs font-bold text-amber-200 flex items-center gap-1.5 cursor-pointer"
               >
@@ -1412,13 +1446,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       <div className="flex flex-wrap gap-1.5 pt-1">
                         <button
                           type="button"
-                          onClick={() => {
-                            onUpdateSubmission(s.id, {
+                          onClick={async () => {
+                            const ok = await onUpdateSubmission(s.id, {
                               status: 'approved',
                               blocked: false,
                               reviewedAt: new Date().toISOString(),
                             });
-                            showToast(`${s.name} approved!`);
+                            showToast(
+                              ok
+                                ? `${s.name} approved!`
+                                : 'Approve failed. Please retry.'
+                            );
                           }}
                           className="min-h-[32px] px-2.5 rounded-lg bg-emerald-500 text-slate-950 text-[11px] font-extrabold flex items-center gap-1 cursor-pointer"
                         >
@@ -1427,9 +1465,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() => {
-                            onUpdateSubmissionStatus(s.id, 'rejected');
-                            showToast(`${s.name} rejected.`);
+                          onClick={async () => {
+                            const ok = await onUpdateSubmissionStatus(
+                              s.id,
+                              'rejected'
+                            );
+                            showToast(
+                              ok
+                                ? `${s.name} rejected.`
+                                : 'Reject failed. Please retry.'
+                            );
                           }}
                           className="min-h-[32px] px-2.5 rounded-lg bg-rose-500/22 text-rose-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
                         >
@@ -1438,9 +1483,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() => {
-                            onResetDeviceLock(s.id);
-                            showToast('Device lock reset!');
+                          onClick={async () => {
+                            const ok = await onResetDeviceLock(s.id);
+                            showToast(
+                              ok
+                                ? 'Device lock reset!'
+                                : 'Reset failed. Please retry.'
+                            );
                           }}
                           className="min-h-[32px] px-2.5 rounded-lg bg-sky-500/20 text-sky-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
                         >
@@ -1449,13 +1498,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() => {
+                          onClick={async () => {
                             const cur = s.expiresAt ? Date.parse(s.expiresAt) : 0;
                             const base = cur > Date.now() ? cur : Date.now();
-                            onUpdateSubmission(s.id, {
+                            const ok = await onUpdateSubmission(s.id, {
                               expiresAt: new Date(base + 30 * 86400000).toISOString(),
                             });
-                            showToast(`${s.name} extended +30 days!`);
+                            showToast(
+                              ok
+                                ? `${s.name} extended +30 days!`
+                                : 'Extend failed. Please retry.'
+                            );
                           }}
                           className="min-h-[32px] px-2.5 rounded-lg bg-amber-500/20 text-amber-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
                         >
@@ -1464,10 +1517,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() => {
+                          onClick={async () => {
                             const next = !(s.deviceLocked !== false);
-                            onUpdateSubmission(s.id, {deviceLocked: next});
-                            showToast(next ? 'Device lock ON' : 'Device lock OFF');
+                            const ok = await onUpdateSubmission(s.id, {
+                              deviceLocked: next,
+                            });
+                            showToast(
+                              ok
+                                ? next
+                                  ? 'Device lock ON'
+                                  : 'Device lock OFF'
+                                : 'Update failed. Please retry.'
+                            );
                           }}
                           className="min-h-[32px] px-2.5 rounded-lg bg-white/8 text-slate-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
                         >
@@ -1480,10 +1541,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() => {
+                          onClick={async () => {
                             const next = !s.blocked;
-                            onUpdateSubmission(s.id, {blocked: next});
-                            showToast(next ? 'User blocked!' : 'User unblocked!');
+                            const ok = await onUpdateSubmission(s.id, {
+                              blocked: next,
+                            });
+                            showToast(
+                              ok
+                                ? next
+                                  ? 'User blocked!'
+                                  : 'User unblocked!'
+                                : 'Update failed. Please retry.'
+                            );
                           }}
                           className="min-h-[32px] px-2.5 rounded-lg bg-red-500/20 text-red-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
                         >
@@ -2898,8 +2967,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           openEditItem(app);
         }}
         onApprovePending={() => {
-          void onBulkApprovePending();
-          showToast('Approved all pending members');
+          void onBulkApprovePending().then((ok) =>
+            showToast(
+              ok
+                ? 'Approved all pending members'
+                : 'Approve failed. Please retry.'
+            )
+          );
         }}
         onToggleMaintenance={() => {
           const next = !settings.maintenanceMode;

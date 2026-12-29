@@ -807,17 +807,19 @@ export default async function handler(req: ReqLike, res: ResLike) {
         return;
       }
 
-      // Public student status lookup (returns ONLY that student's record without screenshot)
+      // Public student status lookup by id or 10-digit phone (returns ONLY that owner's record without screenshot)
       if (body.action === 'checkStatus') {
+        const rawId = typeof body.id === 'string' ? body.id.trim() : '';
+        const safeId = /^[a-zA-Z0-9_-]{4,80}$/.test(rawId) ? rawId : '';
         const digits = normalizePhone(body.phone);
-        if (digits.length !== 10) {
-          res.status(400).json({configured: true, error: 'Invalid mobile number'});
+        if (!safeId && digits.length !== 10) {
+          res.status(400).json({configured: true, error: 'Invalid mobile number or request ID'});
           return;
         }
         const existing = await redisGet(config, STATE_KEY);
-        const matched = (existing?.submissions ?? []).find(
-          (s) => normalizePhone(s.phone) === digits
-        );
+        const matched = safeId
+          ? (existing?.submissions ?? []).find((s) => String(s.id) === safeId)
+          : (existing?.submissions ?? []).find((s) => normalizePhone(s.phone) === digits);
         res.status(200).json({
           configured: true,
           submission: matched ? sanitizeSubmissionForOwner(matched) : null,
@@ -825,7 +827,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
         return;
       }
 
-      // Public payment submission (always forces status='pending' and blocked=false server-side)
+      // Public payment submission (always forces status='pending' and blocked=false for non-admin callers)
       if (body.action === 'submitPayment') {
         const existing: StoredState = (await redisGet(config, STATE_KEY)) ?? {
           settings: {},
@@ -833,17 +835,23 @@ export default async function handler(req: ReqLike, res: ResLike) {
           submissions: [],
         };
         const sub = body.submission;
-        if (!sub || typeof sub.id !== 'string') {
+        if (!sub || typeof sub.id !== 'string' || !sub.id.trim()) {
           res.status(400).json({configured: true, error: 'Invalid submission'});
           return;
         }
+        const safeId = sub.id.trim().slice(0, 80);
         const phoneDigits = normalizePhone(sub.phone);
+        if (phoneDigits.length !== 10) {
+          res.status(400).json({configured: true, error: 'Valid 10-digit mobile number required'});
+          return;
+        }
         const deviceId = typeof sub.deviceId === 'string' ? sub.deviceId.trim() : '';
         const prior = existing.submissions.find(
           (s) => normalizePhone(s.phone) === phoneDigits
         );
         // Prevent hijacking another device's locked approved account
         if (
+          !isAdmin &&
           prior &&
           prior.status === 'approved' &&
           prior.deviceLocked !== false &&
@@ -858,20 +866,48 @@ export default async function handler(req: ReqLike, res: ResLike) {
           return;
         }
 
+        const rawShot = typeof sub.screenshotDataUrl === 'string' ? sub.screenshotDataUrl : '';
+        if (rawShot && (!rawShot.startsWith('data:image/') || rawShot.length > 2_500_000)) {
+          res.status(400).json({
+            configured: true,
+            error: 'Invalid or oversized payment screenshot. Please upload a smaller JPG/PNG.',
+          });
+          return;
+        }
+        if (!isAdmin && !rawShot) {
+          res.status(400).json({
+            configured: true,
+            error: 'Payment screenshot is required.',
+          });
+          return;
+        }
+
+        const nowIso = new Date().toISOString();
+        const resolvedStatus =
+          isAdmin &&
+          (sub.status === 'approved' || sub.status === 'rejected' || sub.status === 'pending')
+            ? sub.status
+            : 'pending';
+        const safeName = String(sub.name ?? '').trim().slice(0, 80) || 'Student';
+
         const safeSub: Record<string, unknown> = {
-          id: sub.id,
-          name: String(sub.name ?? '').slice(0, 80),
+          id: safeId,
+          name: safeName,
           phone: phoneDigits,
-          telegramUsername: String(sub.telegramUsername ?? '').slice(0, 60),
-          screenshotDataUrl:
-            typeof sub.screenshotDataUrl === 'string' &&
-            sub.screenshotDataUrl.startsWith('data:image/')
-              ? sub.screenshotDataUrl
-              : '',
-          status: isAdmin && typeof sub.status === 'string' ? sub.status : 'pending',
-          submittedAt: new Date().toISOString(),
+          telegramUsername: String(sub.telegramUsername ?? '').trim().slice(0, 60),
+          screenshotDataUrl: rawShot,
+          status: resolvedStatus,
+          submittedAt: nowIso,
+          ...(isAdmin && resolvedStatus === 'approved'
+            ? {
+                reviewedAt:
+                  typeof sub.reviewedAt === 'string' && sub.reviewedAt
+                    ? sub.reviewedAt
+                    : nowIso,
+              }
+            : {}),
           deviceId: deviceId.slice(0, 64),
-          deviceLabel: String(sub.deviceLabel ?? '').slice(0, 80),
+          deviceLabel: String(sub.deviceLabel ?? '').trim().slice(0, 80),
           deviceLocked: true,
           blocked: false,
         };
@@ -880,14 +916,27 @@ export default async function handler(req: ReqLike, res: ResLike) {
           submissions: [
             safeSub,
             ...existing.submissions.filter(
-              (s) => normalizePhone(s.phone) !== phoneDigits && s.id !== sub.id
+              (s) => normalizePhone(s.phone) !== phoneDigits && s.id !== safeId
             ),
           ].slice(0, 300),
+          auditLogs: appendAudit(existing, {
+            action:
+              isAdmin && resolvedStatus === 'approved'
+                ? 'Admin Quick Approve'
+                : 'Payment Request',
+            category: 'members',
+            target: `${safeName} (${phoneDigits})`,
+            detail:
+              isAdmin && resolvedStatus === 'approved'
+                ? 'Pre-approved directly by admin'
+                : 'New payment screenshot submitted',
+          }),
         };
         await redisSet(config, STATE_KEY, next);
         const activeMembers = await getActiveMembersCount(config, next).catch(() => 0);
         res.status(200).json({
           configured: true,
+          isAdmin,
           state: isAdmin ? next : sanitizeStateForPublic(next),
           submission: sanitizeSubmissionForOwner(safeSub),
           activeMembers,
@@ -961,19 +1010,40 @@ export default async function handler(req: ReqLike, res: ResLike) {
         }
         case 'updateSubmission': {
           if (body.id && body.patch && typeof body.patch === 'object') {
-            const targetSub = existing.submissions.find((s) => s.id === body.id);
-            next = {
-              ...existing,
-              submissions: existing.submissions.map((s) =>
-                s.id === body.id ? {...s, ...body.patch} : s
-              ),
-              auditLogs: appendAudit(existing, {
-                action: 'Member Updated',
-                category: 'members',
-                target: String(targetSub?.name || targetSub?.phone || body.id),
-                detail: `Fields: ${Object.keys(body.patch).join(', ')}`,
-              }),
-            };
+            const rawPatch = body.patch as Record<string, unknown>;
+            const allowedKeys = new Set([
+              'status',
+              'blocked',
+              'deviceId',
+              'deviceLabel',
+              'deviceLocked',
+              'adminNote',
+              'expiresAt',
+              'reviewedAt',
+            ]);
+            const safePatch: Record<string, unknown> = {};
+            for (const [k, v] of Object.entries(rawPatch)) {
+              if (!allowedKeys.has(k)) continue;
+              if (k === 'status' && v !== 'pending' && v !== 'approved' && v !== 'rejected') {
+                continue;
+              }
+              safePatch[k] = v;
+            }
+            if (Object.keys(safePatch).length > 0) {
+              const targetSub = existing.submissions.find((s) => s.id === body.id);
+              next = {
+                ...existing,
+                submissions: existing.submissions.map((s) =>
+                  s.id === body.id ? {...s, ...safePatch} : s
+                ),
+                auditLogs: appendAudit(existing, {
+                  action: 'Member Updated',
+                  category: 'members',
+                  target: String(targetSub?.name || targetSub?.phone || body.id),
+                  detail: `Fields: ${Object.keys(safePatch).join(', ')}`,
+                }),
+              };
+            }
           }
           break;
         }

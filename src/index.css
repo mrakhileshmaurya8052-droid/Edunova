@@ -212,6 +212,22 @@ body {
   }
 }
 
+@keyframes kslProgress {
+  0% {
+    transform: translateX(-100%);
+  }
+  50% {
+    transform: translateX(40%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+.ksl-progress-bar {
+  animation: kslProgress 1.25s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
 @media print {
   html,
   body {

@@ -24,7 +24,7 @@ const STATE_KEY = 'edunova_cloud_state_v1';
 const MAX_REDIRECTS = 3;
 const MAX_BYTES = 4 * 1024 * 1024;
 const MAX_PDF_BYTES = 12 * 1024 * 1024;
-const FETCH_TIMEOUT_MS = 9000;
+const FETCH_TIMEOUT_MS = 4500;
 const APPS_CACHE_TTL_MS = 10_000;
 const DNS_CACHE_TTL_MS = 5 * 60_000;
 const VIEWER_TOKEN_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
@@ -230,7 +230,10 @@ function applySubRequestCors(req: ReqLike, res: ResLike) {
     res.setHeader('Vary', 'Origin');
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, HEAD, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, X-KSL-Viewer');
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, Accept, Authorization, X-Requested-With, X-API-Key, X-KSL-Viewer'
+  );
 }
 
 function verifyViewerTokenOrigin(
@@ -473,7 +476,7 @@ function isBlockedIp(ip: string): boolean {
   return true;
 }
 
-async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
+function validatePublicUrlSyntax(rawUrl: string): URL {
   const normalized = normalizeHttpUrl(rawUrl);
   if (!normalized) throw new Error('Blocked URL scheme');
   const parsed = new URL(normalized);
@@ -483,15 +486,24 @@ async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
     !host ||
     host === 'localhost' ||
     host.endsWith('.localhost') ||
-    host.endsWith('.local')
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host === 'metadata.google.internal'
   ) {
     throw new Error('Blocked local host');
   }
 
-  if (net.isIP(host)) {
-    if (isBlockedIp(host)) throw new Error('Blocked private IP');
-    return parsed;
+  if (net.isIP(host) && isBlockedIp(host)) {
+    throw new Error('Blocked private IP');
   }
+
+  return parsed;
+}
+
+async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
+  const parsed = validatePublicUrlSyntax(rawUrl);
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (net.isIP(host)) return parsed;
 
   const now = Date.now();
   const cachedDns = dnsCache.get(host);
@@ -1205,6 +1217,7 @@ function buildSpaRuntimeSnippet(
       var method = ((init && init.method) || 'GET').toUpperCase();
       var body = undefined;
       var contentType = '';
+      var extraHeaders = {};
       if (init && init.body !== undefined && init.body !== null && typeof init.body === 'string') {
         body = init.body;
       }
@@ -1212,6 +1225,10 @@ function buildSpaRuntimeSnippet(
         try {
           var h = new Headers(init.headers);
           contentType = h.get('content-type') || '';
+          ['accept', 'authorization', 'x-requested-with', 'x-api-key'].forEach(function(hk){
+            var hv = h.get(hk);
+            if (hv) extraHeaders[hk] = hv;
+          });
         } catch(e){}
       }
       try {
@@ -1222,6 +1239,7 @@ function buildSpaRuntimeSnippet(
           method: method,
           body: body,
           contentType: contentType,
+          headers: extraHeaders,
           vt: VIEWER_TOKEN
         }, '*');
       } catch(e) {
@@ -1242,7 +1260,11 @@ function buildSpaRuntimeSnippet(
         var sameOriginAbs = resolveSameOriginAbs(rawUrl);
         var reqMethod = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
         if (sameOriginAbs && (reqMethod === 'GET' || reqMethod === 'POST' || reqMethod === 'HEAD') && window.parent && window.parent !== window) {
-          return bridgeFetch(sameOriginAbs, init);
+          var mergedInit = init || {};
+          if (typeof Request !== 'undefined' && input instanceof Request && !mergedInit.headers) {
+            mergedInit = Object.assign({}, mergedInit, { headers: input.headers, method: reqMethod });
+          }
+          return bridgeFetch(sameOriginAbs, mergedInit);
         }
         if (typeof input === 'string' && input.charAt(0) === '/' && input.charAt(1) !== '/') {
           input = ORIGIN + input;
@@ -1253,11 +1275,75 @@ function buildSpaRuntimeSnippet(
   } catch(e){}
   try {
     var origXhrOpen = XMLHttpRequest.prototype.open;
-    XMLHttpRequest.prototype.open = function(method, url){
+    var origXhrSetHdr = XMLHttpRequest.prototype.setRequestHeader;
+    var origXhrSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function(method, url, asyncFlag){
+      this.__kslMethod = String(method || 'GET').toUpperCase();
+      this.__kslRawUrl = typeof url === 'string' ? url : String(url || '');
+      this.__kslAsync = asyncFlag !== false;
+      this.__kslHeaders = {};
       if (typeof url === 'string' && url.charAt(0) === '/' && url.charAt(1) !== '/') {
         arguments[1] = ORIGIN + url;
       }
       return origXhrOpen.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.setRequestHeader = function(name, value){
+      try {
+        if (this.__kslHeaders && typeof name === 'string') {
+          this.__kslHeaders[name.toLowerCase()] = String(value);
+        }
+      } catch(e){}
+      return origXhrSetHdr.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.send = function(body){
+      var self = this;
+      var sameOriginAbs = resolveSameOriginAbs(self.__kslRawUrl);
+      var m = self.__kslMethod || 'GET';
+      if (
+        sameOriginAbs &&
+        self.__kslAsync &&
+        (m === 'GET' || m === 'POST' || m === 'HEAD') &&
+        (body === undefined || body === null || typeof body === 'string') &&
+        window.parent &&
+        window.parent !== window
+      ) {
+        bridgeFetch(sameOriginAbs, {
+          method: m,
+          headers: self.__kslHeaders || {},
+          body: typeof body === 'string' ? body : undefined
+        }).then(function(resp){
+          return resp.text().then(function(text){
+            var ct = resp.headers.get('content-type') || '';
+            var parsedResp = text;
+            if (self.responseType === 'json') {
+              try { parsedResp = JSON.parse(text); } catch(e) { parsedResp = null; }
+            }
+            try { Object.defineProperty(self, 'readyState', { configurable: true, get: function(){ return 4; } }); } catch(e){}
+            try { Object.defineProperty(self, 'status', { configurable: true, get: function(){ return resp.status; } }); } catch(e){}
+            try { Object.defineProperty(self, 'statusText', { configurable: true, get: function(){ return resp.statusText || ''; } }); } catch(e){}
+            try { Object.defineProperty(self, 'responseText', { configurable: true, get: function(){ return text; } }); } catch(e){}
+            try { Object.defineProperty(self, 'response', { configurable: true, get: function(){ return parsedResp; } }); } catch(e){}
+            try { Object.defineProperty(self, 'responseURL', { configurable: true, get: function(){ return sameOriginAbs; } }); } catch(e){}
+            self.getResponseHeader = function(h){ return String(h || '').toLowerCase() === 'content-type' ? ct : null; };
+            self.getAllResponseHeaders = function(){ return ct ? 'content-type: ' + ct + '\r\n' : ''; };
+            if (typeof self.onreadystatechange === 'function') try { self.onreadystatechange(new Event('readystatechange')); } catch(e){}
+            try { self.dispatchEvent(new Event('readystatechange')); } catch(e){}
+            if (typeof self.onload === 'function') try { self.onload(new ProgressEvent('load')); } catch(e){}
+            try { self.dispatchEvent(new ProgressEvent('load')); } catch(e){}
+            if (typeof self.onloadend === 'function') try { self.onloadend(new ProgressEvent('loadend')); } catch(e){}
+            try { self.dispatchEvent(new ProgressEvent('loadend')); } catch(e){}
+          });
+        }).catch(function(){
+          try { Object.defineProperty(self, 'readyState', { configurable: true, get: function(){ return 4; } }); } catch(e){}
+          try { Object.defineProperty(self, 'status', { configurable: true, get: function(){ return 0; } }); } catch(e){}
+          if (typeof self.onerror === 'function') try { self.onerror(new ProgressEvent('error')); } catch(e){}
+          try { self.dispatchEvent(new ProgressEvent('error')); } catch(e){}
+          if (typeof self.onloadend === 'function') try { self.onloadend(new ProgressEvent('loadend')); } catch(e){}
+          try { self.dispatchEvent(new ProgressEvent('loadend')); } catch(e){}
+        });
+        return;
+      }
+      return origXhrSend.apply(this, arguments);
     };
   } catch(e){}
 
@@ -1586,7 +1672,9 @@ function injectBaseTag(
   );
   const socialGuard = blockSocialLinks ? SOCIAL_BLOCKER_SNIPPET : '';
   const antiCopy = securityShieldEnabled ? ANTI_COPY_SNIPPET : '';
-  const injection = `<base href="${safeBase}" /><meta name="referrer" content="no-referrer" />${spaRuntime}${antiCopy}${socialGuard}`;
+  const smoothScrollStyle =
+    '<style id="ksl-smooth-scroll">html,body{-webkit-overflow-scrolling:touch;overscroll-behavior-y:contain;}</style>';
+  const injection = `<base href="${safeBase}" /><meta name="referrer" content="no-referrer" />${smoothScrollStyle}${spaRuntime}${antiCopy}${socialGuard}`;
 
   let cleaned = html
     .replace(/<meta[^>]+http-equiv=["']?content-security-policy["']?[^>]*>/gi, '')
@@ -1851,7 +1939,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
       return;
     }
 
-    const registeredParsed = await assertSafePublicUrl(registeredUrl);
+    const registeredParsed = validatePublicUrlSyntax(registeredUrl);
     const tokenOrigin = verifyViewerTokenOrigin(viewerTokenParam, appId, serverId);
     const authorizedOrigin = tokenOrigin || registeredParsed.origin;
 
@@ -1918,6 +2006,10 @@ export default async function handler(req: ReqLike, res: ResLike) {
             'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
           Accept: headerValue(req, 'accept') || 'application/json,text/plain,*/*',
         };
+        for (const hName of ['authorization', 'x-requested-with', 'x-api-key']) {
+          const hv = headerValue(req, hName);
+          if (hv) forwardHeaders[hName] = hv;
+        }
         let bodyPayload: string | undefined;
         if (method === 'POST' && req.body !== undefined && req.body !== null) {
           const serialized =
@@ -1930,13 +2022,33 @@ export default async function handler(req: ReqLike, res: ResLike) {
           forwardHeaders['Content-Type'] =
             headerValue(req, 'content-type') || 'application/json';
         }
-        const upstream = await fetch(resParsed.toString(), {
-          method,
-          redirect: 'manual',
-          signal: controller.signal,
-          headers: forwardHeaders,
-          body: bodyPayload,
-        });
+        let currentResUrl = resParsed.toString();
+        let upstream: Response | null = null;
+        for (let hop = 0; hop <= 2; hop++) {
+          const hopUrl = await assertSafePublicUrl(currentResUrl);
+          if (hopUrl.origin !== tokenOrigin) {
+            res.status(403).json({error: 'Redirect origin mismatch'});
+            return;
+          }
+          upstream = await fetch(hopUrl.toString(), {
+            method: hop > 0 && method === 'POST' ? 'GET' : method,
+            redirect: 'manual',
+            signal: controller.signal,
+            headers: forwardHeaders,
+            body: hop > 0 ? undefined : bodyPayload,
+          });
+          if (upstream.status >= 300 && upstream.status < 400) {
+            const loc = upstream.headers.get('location');
+            if (!loc || hop === 2) break;
+            currentResUrl = new URL(loc, hopUrl).toString();
+            continue;
+          }
+          break;
+        }
+        if (!upstream) {
+          res.status(502).json({error: 'Upstream unavailable'});
+          return;
+        }
         const buf = await upstream.arrayBuffer();
         if (buf.byteLength > MAX_BYTES) {
           res.status(413).json({error: 'Response too large'});
@@ -2005,18 +2117,21 @@ export default async function handler(req: ReqLike, res: ResLike) {
       }
     }
 
-    // 4. Fetch HTML / document from target (validate public destination strictly BEFORE fallback)
-    await assertSafePublicUrl(effectiveTargetUrl);
+    // 4. Fetch HTML / document from target (keep strict SSRF DNS check before server fetch;
+    // strictly reject private/blocked hosts, gracefully fall back to hidden inner frame
+    // when cloud DNS/network cannot reach a valid public domain like ENOTFOUND / timeout).
     let response: Response;
     let finalUrl: URL;
     try {
+      await assertSafePublicUrl(effectiveTargetUrl);
       const fetched = await fetchWithSafeRedirects(effectiveTargetUrl);
       response = fetched.response;
       finalUrl = fetched.finalUrl;
-    } catch {
-      // Upstream unreachable from cloud IP (e.g. gov TLS/geo block like ncert.nic.in):
-      // fall back to strict sandboxed inner iframe so the student's browser loads it directly
-      // while keeping raw URLs completely hidden from the store UI.
+    } catch (fetchErr) {
+      const msg = fetchErr instanceof Error ? fetchErr.message : '';
+      if (msg.startsWith('Blocked ')) {
+        throw fetchErr;
+      }
       sendInnerPayload(res, wantsJson, effectiveTargetUrl, blockSocialLinks);
       return;
     }
@@ -2091,7 +2206,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
       // render it in a direct sandboxed iframe with real origin (allow-same-origin) so
       // JS modules, cookies, login, Firebase, localStorage, and video players work 100%,
       // while popups/top-navigation remain strictly blocked and /api/store hides all URLs.
-      if (response.status >= 200 && response.status < 400 && !isFrameBlockedByHeaders(response.headers)) {
+      if (response.status >= 200 && response.status < 500 && !isFrameBlockedByHeaders(response.headers)) {
         sendInnerPayload(res, wantsJson, finalUrl.toString(), blockSocialLinks);
         return;
       }

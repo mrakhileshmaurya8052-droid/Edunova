@@ -25,6 +25,7 @@ import {normalizePhoneDigits} from '../utils/image';
 
 const LEGACY_STATE_KEY = 'ksl_portal_state_v3';
 const SESSION_KEY = 'ksl_portal_session_v3';
+const MY_SUBMISSION_KEY = 'ksl_my_sub_v1';
 const COOKIE_ACCESS_KEY = 'ksl_access_v3';
 const COOKIE_SUBMISSION_KEY = 'ksl_sub_id_v3';
 const SYNC_CHANNEL = 'ksl_sync_v3';
@@ -200,6 +201,36 @@ function safeWrite(key: string, value: unknown): boolean {
   }
 }
 
+function loadMySubmission(): PaymentSubmission | null {
+  try {
+    const raw = window.localStorage.getItem(MY_SUBMISSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PaymentSubmission;
+    if (!parsed || typeof parsed.id !== 'string' || !parsed.id.trim()) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function saveMySubmission(sub: PaymentSubmission | null): void {
+  try {
+    if (!sub) {
+      window.localStorage.removeItem(MY_SUBMISSION_KEY);
+      return;
+    }
+    const {screenshotDataUrl: _dropShot, adminNote: _dropNote, ...safe} = sub;
+    window.localStorage.setItem(
+      MY_SUBMISSION_KEY,
+      JSON.stringify({...safe, screenshotDataUrl: ''})
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 function broadcastChange(): void {
   if (typeof BroadcastChannel === 'undefined') return;
   try {
@@ -221,7 +252,10 @@ function computeLocalActiveMembers(submissions: PaymentSubmission[]): number {
 export function useEduNovaStore() {
   const [state, setState] = useState<EduNovaState>(() => {
     clearLegacyLocalState();
-    return DEFAULT_STATE;
+    const initialSub = loadMySubmission();
+    return initialSub
+      ? {...DEFAULT_STATE, submissions: [initialSub]}
+      : DEFAULT_STATE;
   });
   const [session, setSession] = useState<SessionState>(() => loadSession());
   const [storageWarning, setStorageWarning] = useState<string | null>(null);
@@ -231,6 +265,8 @@ export function useEduNovaStore() {
   const [cloudActiveMembers, setCloudActiveMembers] = useState<number | null>(null);
   const stateRef = useRef(state);
   stateRef.current = state;
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
 
   const applyLocalState = useCallback((next: EduNovaState, broadcast = false) => {
     stateRef.current = next;
@@ -281,24 +317,65 @@ export function useEduNovaStore() {
 
     if (resp.state) {
       const merged = mergeState(resp.state);
+      if (!resp.isAdmin) {
+        const activeSubId =
+          sessionRef.current.submissionId || loadSession().submissionId;
+        if (activeSubId) {
+          const prevOwner =
+            stateRef.current.submissions.find((s) => s.id === activeSubId) ??
+            loadMySubmission();
+          const statusRes = await postCloudAction({
+            action: 'checkStatus',
+            id: activeSubId,
+          });
+          if (statusRes.configured && !statusRes.error) {
+            if (statusRes.submission) {
+              const liveOwner: PaymentSubmission = {
+                ...statusRes.submission,
+                screenshotDataUrl:
+                  statusRes.submission.screenshotDataUrl ||
+                  (prevOwner?.id === statusRes.submission.id
+                    ? prevOwner.screenshotDataUrl
+                    : ''),
+              };
+              saveMySubmission(statusRes.submission);
+              merged.submissions = [liveOwner];
+            } else {
+              // Server explicitly confirmed the request was deleted by admin
+              saveMySubmission(null);
+              merged.submissions = [];
+              commitSession((prev) =>
+                prev.submissionId === activeSubId
+                  ? {...prev, submissionId: null}
+                  : prev
+              );
+            }
+          } else if (prevOwner && prevOwner.id === activeSubId) {
+            // Preserve owner record on transient status lookup failure
+            merged.submissions = [prevOwner];
+          }
+        }
+      }
       applyLocalState(merged, false);
       return merged;
     }
 
-    const seeded = await postCloudAction({
-      action: 'replaceAll',
-      state: DEFAULT_STATE,
-    });
-    if (typeof seeded.activeMembers === 'number') {
-      setCloudActiveMembers(seeded.activeMembers);
-    }
-    if (seeded.state) {
-      const merged = mergeState(seeded.state);
-      applyLocalState(merged, false);
-      return merged;
+    if (resp.isAdmin) {
+      const seeded = await postCloudAction({
+        action: 'replaceAll',
+        state: DEFAULT_STATE,
+      });
+      if (typeof seeded.activeMembers === 'number') {
+        setCloudActiveMembers(seeded.activeMembers);
+      }
+      if (seeded.state) {
+        const merged = mergeState(seeded.state);
+        applyLocalState(merged, false);
+        return merged;
+      }
     }
     return stateRef.current;
-  }, [applyLocalState]);
+  }, [applyLocalState, commitSession]);
 
   // Real-time cloud sync & active member presence heartbeat
   useEffect(() => {
@@ -375,12 +452,15 @@ export function useEduNovaStore() {
       if (res.configured) {
         setSyncMode('cloud');
         if (res.submission) {
+          saveMySubmission(res.submission);
           commitState((prev) => ({
             ...prev,
             submissions: [
               res.submission!,
               ...prev.submissions.filter(
-                (s) => normalizePhoneDigits(s.phone) !== digits
+                (s) =>
+                  normalizePhoneDigits(s.phone) !== digits &&
+                  s.id !== res.submission!.id
               ),
             ],
           }));
@@ -398,6 +478,7 @@ export function useEduNovaStore() {
   }, [commitSession]);
 
   const logoutSession = useCallback(() => {
+    saveMySubmission(null);
     commitSession(() => ({accessUnlocked: false, submissionId: null}));
   }, [commitSession]);
 
@@ -443,73 +524,88 @@ export function useEduNovaStore() {
         blocked: false,
       };
 
-      const {ok} = commitState((prev) => ({
-        ...prev,
-        submissions: [
-          entry,
-          ...prev.submissions.filter(
-            (s) => normalizePhoneDigits(s.phone) !== targetDigits
-          ),
-        ],
-      }));
-
       const cloudRes = await postCloudAction({
         action: 'submitPayment',
         submission: entry,
       });
 
-      if (cloudRes.configured) {
-        setSyncMode('cloud');
-        if (typeof cloudRes.activeMembers === 'number') {
-          setCloudActiveMembers(cloudRes.activeMembers);
-        }
-        if (cloudRes.error) {
-          return {
-            ok: false,
-            error: `Could not sync payment request: ${cloudRes.error}`,
-          };
-        }
-        if (cloudRes.state) {
-          applyLocalState(mergeState(cloudRes.state), true);
-        }
-        commitSession(() => ({accessUnlocked: true, submissionId: id}));
-        return {ok: true, entry};
-      }
-
-      if (!ok) {
+      if (!cloudRes.configured) {
         return {
           ok: false,
           error:
-            'Browser storage full hai. Chhota screenshot upload karein ya purane requests delete karein.',
+            cloudRes.error ||
+            'Server se connect nahi ho paya. Kripya Retry karein.',
         };
       }
 
-      commitSession(() => ({accessUnlocked: true, submissionId: id}));
-      return {ok: true, entry};
+      setSyncMode('cloud');
+      if (typeof cloudRes.activeMembers === 'number') {
+        setCloudActiveMembers(cloudRes.activeMembers);
+      }
+      if (cloudRes.error) {
+        return {
+          ok: false,
+          error: cloudRes.error,
+        };
+      }
+
+      const ownerBase = cloudRes.submission ?? entry;
+      const savedSub: PaymentSubmission = {
+        ...ownerBase,
+        screenshotDataUrl: entry.screenshotDataUrl,
+      };
+      saveMySubmission(ownerBase);
+
+      if (cloudRes.state) {
+        const merged = mergeState(cloudRes.state);
+        if (!cloudRes.isAdmin) {
+          // Public response returns submissions: [] for privacy — keep the student's own record!
+          merged.submissions = [savedSub];
+        }
+        applyLocalState(merged, true);
+      } else {
+        commitState((prev) => ({
+          ...prev,
+          submissions: [
+            savedSub,
+            ...prev.submissions.filter(
+              (s) =>
+                normalizePhoneDigits(s.phone) !== targetDigits &&
+                s.id !== savedSub.id
+            ),
+          ],
+        }));
+      }
+      commitSession(() => ({accessUnlocked: true, submissionId: savedSub.id}));
+      return {ok: true, entry: savedSub};
     },
     [applyLocalState, commitSession, commitState]
   );
 
   const updateSubmission = useCallback(
-    (id: string, patch: Partial<PaymentSubmission>) => {
+    async (id: string, patch: Partial<PaymentSubmission>): Promise<boolean> => {
       commitState((prev) => ({
         ...prev,
         submissions: prev.submissions.map((item) =>
           item.id === id ? {...item, ...patch} : item
         ),
       }));
-      void postCloudAction({action: 'updateSubmission', id, patch}).then(
-        (res) => {
-          if (res.configured && res.state) {
-            applyLocalState(mergeState(res.state), true);
-          }
-          if (typeof res.activeMembers === 'number') {
-            setCloudActiveMembers(res.activeMembers);
-          }
-        }
-      );
+      const res = await postCloudAction({action: 'updateSubmission', id, patch});
+      if (!res.configured || res.error) {
+        setSyncError(res.error || 'Could not update member on server');
+        void syncFromCloud();
+        return false;
+      }
+      setSyncError(null);
+      if (res.state) {
+        applyLocalState(mergeState(res.state), true);
+      }
+      if (typeof res.activeMembers === 'number') {
+        setCloudActiveMembers(res.activeMembers);
+      }
+      return true;
     },
-    [applyLocalState, commitState]
+    [applyLocalState, commitState, syncFromCloud]
   );
 
   const bindCurrentDevice = useCallback(
@@ -517,16 +613,19 @@ export function useEduNovaStore() {
       const device = getDeviceProfile();
       commitState((prev) => ({
         ...prev,
-        submissions: prev.submissions.map((item) =>
-          item.id === id
-            ? {
-                ...item,
-                deviceId: device.deviceId,
-                deviceLabel: device.summary,
-                deviceLocked: true,
-              }
-            : item
-        ),
+        submissions: prev.submissions.map((item) => {
+          if (item.id !== id) return item;
+          const updated = {
+            ...item,
+            deviceId: device.deviceId,
+            deviceLabel: device.summary,
+            deviceLocked: true,
+          };
+          if (sessionRef.current.submissionId === id) {
+            saveMySubmission(updated);
+          }
+          return updated;
+        }),
       }));
       void postCloudAction({
         action: 'bindDevice',
@@ -538,7 +637,11 @@ export function useEduNovaStore() {
   );
 
   const manualApproveByPhone = useCallback(
-    async (name: string, phone: string, customDeviceId?: string) => {
+    async (
+      name: string,
+      phone: string,
+      customDeviceId?: string
+    ): Promise<boolean> => {
       const targetDigits = normalizePhoneDigits(phone);
       const existing = stateRef.current.submissions.find(
         (s) => normalizePhoneDigits(s.phone) === targetDigits
@@ -557,8 +660,7 @@ export function useEduNovaStore() {
               }
             : {}),
         };
-        updateSubmission(existing.id, patch);
-        return;
+        return updateSubmission(existing.id, patch);
       }
 
       const id = `sub_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -587,22 +689,32 @@ export function useEduNovaStore() {
         action: 'submitPayment',
         submission: entry,
       });
-      if (res.configured && res.state) {
+      if (!res.configured || res.error) {
+        setSyncError(res.error || 'Could not approve member on server');
+        void syncFromCloud();
+        return false;
+      }
+      setSyncError(null);
+      if (res.state) {
         applyLocalState(mergeState(res.state), true);
       }
       if (typeof res.activeMembers === 'number') {
         setCloudActiveMembers(res.activeMembers);
       }
+      return true;
     },
-    [applyLocalState, commitState, updateSubmission]
+    [applyLocalState, commitState, syncFromCloud, updateSubmission]
   );
 
   const resetSubmission = useCallback(() => {
+    saveMySubmission(null);
     commitSession((prev) => ({...prev, submissionId: null}));
   }, [commitSession]);
 
   const selectSubmission = useCallback(
     (id: string) => {
+      const found = stateRef.current.submissions.find((s) => s.id === id);
+      if (found) saveMySubmission(found);
       commitSession(() => ({
         accessUnlocked: true,
         submissionId: id,
@@ -612,7 +724,7 @@ export function useEduNovaStore() {
   );
 
   const updateSubmissionStatus = useCallback(
-    (id: string, status: ApprovalStatus) => {
+    async (id: string, status: ApprovalStatus): Promise<boolean> => {
       commitState((prev) => ({
         ...prev,
         submissions: prev.submissions.map((item) =>
@@ -621,23 +733,31 @@ export function useEduNovaStore() {
             : item
         ),
       }));
-      void postCloudAction({action: 'updateSubmissionStatus', id, status}).then(
-        (res) => {
-          if (res.configured && res.state) {
-            applyLocalState(mergeState(res.state), true);
-          }
-          if (typeof res.activeMembers === 'number') {
-            setCloudActiveMembers(res.activeMembers);
-          }
-        }
-      );
+      const res = await postCloudAction({
+        action: 'updateSubmissionStatus',
+        id,
+        status,
+      });
+      if (!res.configured || res.error) {
+        setSyncError(res.error || 'Could not update status on server');
+        void syncFromCloud();
+        return false;
+      }
+      setSyncError(null);
+      if (res.state) {
+        applyLocalState(mergeState(res.state), true);
+      }
+      if (typeof res.activeMembers === 'number') {
+        setCloudActiveMembers(res.activeMembers);
+      }
+      return true;
     },
-    [applyLocalState, commitState]
+    [applyLocalState, commitState, syncFromCloud]
   );
 
   const resetDeviceLock = useCallback(
     (id: string) => {
-      updateSubmission(id, {
+      return updateSubmission(id, {
         deviceId: '',
         deviceLabel: 'Unlocked — binds on next login',
         deviceLocked: true,
@@ -646,46 +766,61 @@ export function useEduNovaStore() {
     [updateSubmission]
   );
 
-  const bulkApprovePending = useCallback(async () => {
-    const now = new Date().toISOString();
-    const {next} = commitState((prev) => ({
-      ...prev,
-      submissions: prev.submissions.map((item) =>
-        item.status === 'pending' && !item.blocked
-          ? {...item, status: 'approved', reviewedAt: now}
-          : item
-      ),
-    }));
-    const res = await postCloudAction({action: 'replaceAll', state: next});
-    if (res.configured && res.state) applyLocalState(mergeState(res.state), true);
+  const bulkApprovePending = useCallback(async (): Promise<boolean> => {
+    const ids = stateRef.current.submissions
+      .filter((item) => item.status === 'pending' && !item.blocked)
+      .map((item) => item.id);
+    if (ids.length === 0) return true;
+    const res = await postCloudAction({
+      action: 'bulkUpdateSubmissions',
+      ids,
+      op: 'approve',
+    });
+    if (!res.configured || res.error) {
+      setSyncError(res.error || 'Could not approve pending requests');
+      return false;
+    }
+    setSyncError(null);
+    if (res.state) applyLocalState(mergeState(res.state), true);
     if (typeof res.activeMembers === 'number') setCloudActiveMembers(res.activeMembers);
-  }, [applyLocalState, commitState]);
+    return true;
+  }, [applyLocalState]);
 
-  const bulkUnlockAllDevices = useCallback(async () => {
-    const {next} = commitState((prev) => ({
-      ...prev,
-      submissions: prev.submissions.map((item) => ({
-        ...item,
-        deviceId: '',
-        deviceLabel: 'Unlocked — binds on next login',
-        deviceLocked: true,
-      })),
-    }));
-    const res = await postCloudAction({action: 'replaceAll', state: next});
-    if (res.configured && res.state) applyLocalState(mergeState(res.state), true);
-  }, [applyLocalState, commitState]);
+  const bulkUnlockAllDevices = useCallback(async (): Promise<boolean> => {
+    const ids = stateRef.current.submissions.map((item) => item.id);
+    if (ids.length === 0) return true;
+    const res = await postCloudAction({
+      action: 'bulkUpdateSubmissions',
+      ids,
+      op: 'unlockDevice',
+    });
+    if (!res.configured || res.error) {
+      setSyncError(res.error || 'Could not unlock devices');
+      return false;
+    }
+    setSyncError(null);
+    if (res.state) applyLocalState(mergeState(res.state), true);
+    return true;
+  }, [applyLocalState]);
 
-  const bulkUnblockAll = useCallback(async () => {
-    const {next} = commitState((prev) => ({
-      ...prev,
-      submissions: prev.submissions.map((item) => ({
-        ...item,
-        blocked: false,
-      })),
-    }));
-    const res = await postCloudAction({action: 'replaceAll', state: next});
-    if (res.configured && res.state) applyLocalState(mergeState(res.state), true);
-  }, [applyLocalState, commitState]);
+  const bulkUnblockAll = useCallback(async (): Promise<boolean> => {
+    const ids = stateRef.current.submissions
+      .filter((item) => item.blocked)
+      .map((item) => item.id);
+    if (ids.length === 0) return true;
+    const res = await postCloudAction({
+      action: 'bulkUpdateSubmissions',
+      ids,
+      op: 'unblock',
+    });
+    if (!res.configured || res.error) {
+      setSyncError(res.error || 'Could not unblock members');
+      return false;
+    }
+    setSyncError(null);
+    if (res.state) applyLocalState(mergeState(res.state), true);
+    return true;
+  }, [applyLocalState]);
 
   const bulkSetCategoryBadge = useCallback(
     async (category: string, badgeText: string) => {
@@ -727,6 +862,7 @@ export function useEduNovaStore() {
       }));
       setSession((prev) => {
         if (prev.submissionId === id) {
+          saveMySubmission(null);
           const next = {...prev, submissionId: null};
           safeWrite(SESSION_KEY, next);
           writeSessionCookies(next);
@@ -735,12 +871,18 @@ export function useEduNovaStore() {
         return prev;
       });
       void postCloudAction({action: 'deleteSubmission', id}).then((res) => {
+        if (res.configured && res.error) {
+          setSyncError(res.error);
+          void syncFromCloud();
+          return;
+        }
         if (res.configured && res.state) {
+          setSyncError(null);
           applyLocalState(mergeState(res.state), true);
         }
       });
     },
-    [applyLocalState, commitState]
+    [applyLocalState, commitState, syncFromCloud]
   );
 
   const updateSettings = useCallback(
@@ -982,8 +1124,10 @@ export function useEduNovaStore() {
     void postCloudAction({action: 'trackOpen', appId}).catch(() => undefined);
   }, []);
 
+  const savedMySub = session.submissionId ? loadMySubmission() : null;
   const currentSubmission =
-    state.submissions.find((s) => s.id === session.submissionId) ?? null;
+    state.submissions.find((s) => s.id === session.submissionId) ??
+    (savedMySub && savedMySub.id === session.submissionId ? savedMySub : null);
 
   const activeMembers =
     cloudActiveMembers !== null

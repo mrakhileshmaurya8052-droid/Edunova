@@ -68,7 +68,7 @@ export type CloudAction =
   | {action: 'adminLogin'; passcode: string}
   | {action: 'heartbeat'; deviceId: string}
   | {action: 'trackOpen'; appId: string}
-  | {action: 'checkStatus'; phone: string}
+  | {action: 'checkStatus'; phone?: string; id?: string}
   | {action: 'bindDevice'; id: string; deviceId: string}
   | {action: 'submitPayment'; submission: PaymentSubmission}
   | {action: 'updateSubmissionStatus'; id: string; status: ApprovalStatus}

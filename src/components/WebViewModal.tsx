@@ -1,4 +1,4 @@
-import React, {useEffect, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -36,9 +36,10 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
 }) => {
   void syncMode;
   const [reloadKey, setReloadKey] = useState(0);
-  const [loading, setLoading] = useState(true);
+  const [resolving, setResolving] = useState(true);
+  const [iframeLoading, setIframeLoading] = useState(true);
   const [blockedToast, setBlockedToast] = useState(false);
-  const [navOverrideSrc, setNavOverrideSrc] = useState<string | null>(null);
+  const [navStack, setNavStack] = useState<string[]>([]);
   const [resolved, setResolved] = useState<ResolvedPayload | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -56,27 +57,46 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
     reloadKey > 0 ? `&fresh=1&r=${reloadKey}` : ''
   }`;
 
-  const effectiveSrc = navOverrideSrc || baseSrc;
+  const effectiveSrc = navStack.length > 0 ? navStack[navStack.length - 1] : baseSrc;
+
+  // Lock background page scroll while full-screen WebView is active
+  useEffect(() => {
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, []);
 
   useEffect(() => {
-    setNavOverrideSrc(null);
+    setNavStack([]);
     viewerTokenRef.current = '';
   }, [app.id, server?.id, reloadKey]);
+
+  // Safety auto-fade for iframe loading overlay so slow SPAs are never blocked
+  useEffect(() => {
+    if (!resolved || resolved.mode === 'error' || resolved.mode === 'card') {
+      setIframeLoading(false);
+      return;
+    }
+    setIframeLoading(true);
+    const safetyTimer = window.setTimeout(() => {
+      setIframeLoading(false);
+    }, 4200);
+    return () => window.clearTimeout(safetyTimer);
+  }, [resolved]);
 
   // Fetch viewer resolution strictly via authenticated same-origin /api/view
   // so every link stays hidden on the server and never falls back to a raw local URL.
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
+    setResolving(true);
+    setIframeLoading(true);
     setResolved(null);
 
     const sep = effectiveSrc.includes('?') ? '&' : '?';
     const url = `${effectiveSrc}${sep}format=json`;
-
     const controller = new AbortController();
-    const fallbackTimer = window.setTimeout(() => {
-      if (!cancelled) setLoading(false);
-    }, 10000);
 
     const loadViewer = async (attempt: number) => {
       try {
@@ -90,7 +110,10 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
         const ct = (resp.headers.get('content-type') || '').toLowerCase();
 
         if (!resp.ok) {
-          if (attempt === 0 && (resp.status === 502 || resp.status === 503 || resp.status === 504)) {
+          if (
+            attempt === 0 &&
+            (resp.status === 502 || resp.status === 503 || resp.status === 504)
+          ) {
             await loadViewer(1);
             return;
           }
@@ -98,9 +121,10 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
           setResolved({
             mode: 'error',
             title: 'Unable to Load',
-            message: `Server returned HTTP ${resp.status}. Please tap Reload or refresh the app.`,
+            message: `Server returned HTTP ${resp.status}. Please tap Reload to retry.`,
           });
-          setLoading(false);
+          setResolving(false);
+          setIframeLoading(false);
           return;
         }
 
@@ -111,8 +135,9 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
             viewerTokenRef.current = data.viewerToken;
           }
           setResolved(data);
+          setResolving(false);
           if (data.mode === 'error' || data.mode === 'card') {
-            setLoading(false);
+            setIframeLoading(false);
           }
           return;
         }
@@ -120,18 +145,24 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
         if (ct.includes('text/html')) {
           const html = await resp.text();
           if (cancelled) return;
-          if (html.includes('__cookie_check') || html.includes('_aistudio-iframe.js')) {
+          if (
+            html.includes('__cookie_check') ||
+            html.includes('_aistudio-iframe.js')
+          ) {
             setResolved({
               mode: 'error',
               title: 'Session Refresh Needed',
-              message: 'Please tap Refresh App once so your session refreshes, then open this app again.',
+              message:
+                'Please tap Refresh App once so your session refreshes, then open this app again.',
               needsPageReload: true,
             });
-            setLoading(false);
+            setResolving(false);
+            setIframeLoading(false);
             return;
           }
           setResolved({mode: 'card', html});
-          setLoading(false);
+          setResolving(false);
+          setIframeLoading(false);
           return;
         }
 
@@ -141,9 +172,12 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
           title: 'Unable to Load',
           message: 'Unexpected server response. Please tap Reload.',
         });
-        setLoading(false);
+        setResolving(false);
+        setIframeLoading(false);
       } catch (err) {
-        if (cancelled || (err instanceof Error && err.name === 'AbortError')) return;
+        if (cancelled || (err instanceof Error && err.name === 'AbortError')) {
+          return;
+        }
         if (attempt === 0) {
           await loadViewer(1);
           return;
@@ -153,7 +187,8 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
           title: 'Connection Interrupted',
           message: 'Please check your internet connection and tap Reload.',
         });
-        setLoading(false);
+        setResolving(false);
+        setIframeLoading(false);
       }
     };
 
@@ -161,7 +196,6 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
 
     return () => {
       cancelled = true;
-      window.clearTimeout(fallbackTimer);
       controller.abort();
     };
   }, [effectiveSrc]);
@@ -184,6 +218,7 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
         method?: string;
         body?: string;
         contentType?: string;
+        headers?: Record<string, string>;
       } | null;
       if (!data || !data.type) return;
 
@@ -208,11 +243,12 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
       ) {
         const vt = data.vt || viewerTokenRef.current;
         if (vt) {
-          setNavOverrideSrc(
-            `/api/view?id=${encodeURIComponent(app.id)}${serverParam}&vt=${encodeURIComponent(
-              vt
-            )}&p=${encodeURIComponent(data.url)}`
-          );
+          const nextUrl = `/api/view?id=${encodeURIComponent(
+            app.id
+          )}${serverParam}&vt=${encodeURIComponent(vt)}&p=${encodeURIComponent(
+            data.url
+          )}`;
+          setNavStack((prev) => [...prev.slice(-15), nextUrl]);
         }
         return;
       }
@@ -234,6 +270,19 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
         )}`;
         const headers: Record<string, string> = {'X-KSL-Viewer': '1'};
         if (data.contentType) headers['Content-Type'] = data.contentType;
+        if (data.headers && typeof data.headers === 'object') {
+          for (const key of [
+            'accept',
+            'authorization',
+            'x-requested-with',
+            'x-api-key',
+          ]) {
+            const val = data.headers[key];
+            if (typeof val === 'string' && val.trim()) {
+              headers[key] = val.trim();
+            }
+          }
+        }
         void fetch(proxyUrl, {
           method: reqMethod,
           credentials: 'same-origin',
@@ -272,21 +321,30 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
     };
   }, [app.id, blockSocial, serverParam]);
 
+  const handleBack = useCallback(() => {
+    if (navStack.length > 0) {
+      setNavStack((prev) => prev.slice(0, -1));
+      return;
+    }
+    onClose();
+  }, [navStack.length, onClose]);
+
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') handleBack();
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [onClose]);
+  }, [handleBack]);
 
   const isInner = resolved?.mode === 'inner';
   const isError = resolved?.mode === 'error';
+  const isBusy = resolving || iframeLoading;
 
   // Strict sandbox WITHOUT allow-popups or allow-top-navigation so no external
   // Telegram / WhatsApp / community link can ever escape or hijack the browser bar.
-  // Inner trusted sites get allow-same-origin directly on their OWN real origin
-  // (no double-sandbox stripping it), while SPA proxy HTML runs strictly opaque.
+  // Inner trusted sites get allow-same-origin directly on their OWN real origin,
+  // while SPA proxy HTML runs strictly opaque.
   const innerSandbox =
     'allow-scripts allow-same-origin allow-forms allow-presentation allow-downloads allow-modals allow-storage-access-by-user-activation';
   const opaqueSandbox =
@@ -294,7 +352,7 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-[#090806] flex flex-col select-none"
+      className="fixed inset-0 z-50 h-dvh w-full bg-[#090806] flex flex-col select-none overscroll-none"
       role="dialog"
       aria-modal="true"
       aria-label={`${serverLabel} — ${app.name}`}
@@ -303,9 +361,9 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
       <header className="relative shrink-0 h-14 bg-[#fbfaf7] border-b border-slate-200/90 px-3 flex items-center justify-between gap-3">
         <button
           type="button"
-          onClick={onClose}
-          aria-label="Back to store"
-          className="w-10 h-10 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-800 flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+          onClick={handleBack}
+          aria-label={navStack.length > 0 ? 'Previous page' : 'Back to store'}
+          className="w-10 h-10 rounded-full bg-slate-100 hover:bg-slate-200 active:scale-95 text-slate-800 flex items-center justify-center shrink-0 cursor-pointer transition-all"
         >
           <ArrowLeft className="w-5 h-5" />
         </button>
@@ -318,14 +376,14 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
           type="button"
           onClick={() => setReloadKey((k) => k + 1)}
           aria-label="Reload page"
-          className="w-10 h-10 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-800 flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+          className="w-10 h-10 rounded-full bg-slate-100 hover:bg-slate-200 active:scale-95 text-slate-800 flex items-center justify-center shrink-0 cursor-pointer transition-all"
         >
-          <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+          <RefreshCw className={`w-4 h-4 ${isBusy && !isError ? 'animate-spin text-amber-600' : ''}`} />
         </button>
 
-        {loading && !isError && (
-          <div className="absolute bottom-0 left-0 right-0 h-[2.5px] bg-slate-200 overflow-hidden">
-            <div className="h-full w-2/5 mx-auto bg-gradient-to-r from-rose-500 via-amber-500 to-rose-500 rounded-full animate-pulse" />
+        {isBusy && !isError && (
+          <div className="absolute bottom-0 left-0 right-0 h-[3px] bg-slate-200/90 overflow-hidden">
+            <div className="ksl-progress-bar h-full w-2/5 bg-gradient-to-r from-rose-500 via-amber-500 to-rose-500 rounded-full" />
           </div>
         )}
       </header>
@@ -358,41 +416,76 @@ export const WebViewModal: React.FC<WebViewModalProps> = ({
               </button>
             </div>
           </div>
-        ) : !resolved ? (
-          <div className="w-full h-full bg-[#090806] flex flex-col items-center justify-center gap-3 text-amber-200">
-            <RefreshCw className="w-7 h-7 animate-spin text-amber-400" />
-            <p className="text-xs font-bold tracking-wide text-slate-300">
-              Opening {app.name}...
-            </p>
-          </div>
-        ) : isInner ? (
-          <iframe
-            ref={iframeRef}
-            key={`inner-${reloadKey}-${resolved.innerUrl}`}
-            src={resolved.innerUrl}
-            title={app.name}
-            loading="eager"
-            onLoad={() => setLoading(false)}
-            className="w-full h-full border-0 bg-white"
-            sandbox={innerSandbox}
-            allow="autoplay; fullscreen; picture-in-picture; encrypted-media; clipboard-write; microphone; camera; web-share; storage-access"
-            allowFullScreen
-            referrerPolicy={resolved.referrerPolicy || 'no-referrer'}
-          />
         ) : (
-          <iframe
-            ref={iframeRef}
-            key={`doc-${reloadKey}-${effectiveSrc}`}
-            srcDoc={resolved.html}
-            title={app.name}
-            loading="eager"
-            onLoad={() => setLoading(false)}
-            className="w-full h-full border-0 bg-white"
-            sandbox={opaqueSandbox}
-            allow="autoplay; fullscreen; picture-in-picture; encrypted-media; clipboard-write; microphone; camera; web-share"
-            allowFullScreen
-            referrerPolicy="no-referrer"
-          />
+          <>
+            {resolved &&
+              (isInner ? (
+                <iframe
+                  ref={iframeRef}
+                  key={`inner-${reloadKey}-${resolved.innerUrl}`}
+                  src={resolved.innerUrl}
+                  title={app.name}
+                  loading="eager"
+                  onLoad={() => setIframeLoading(false)}
+                  className="w-full h-full border-0 bg-white"
+                  sandbox={innerSandbox}
+                  allow="autoplay; fullscreen; picture-in-picture; encrypted-media; clipboard-write; microphone; camera; web-share; storage-access"
+                  allowFullScreen
+                  referrerPolicy={resolved.referrerPolicy || 'no-referrer'}
+                />
+              ) : (
+                <iframe
+                  ref={iframeRef}
+                  key={`doc-${reloadKey}-${effectiveSrc}`}
+                  srcDoc={resolved.html}
+                  title={app.name}
+                  loading="eager"
+                  onLoad={() => setIframeLoading(false)}
+                  className="w-full h-full border-0 bg-white"
+                  sandbox={opaqueSandbox}
+                  allow="autoplay; fullscreen; picture-in-picture; encrypted-media; clipboard-write; microphone; camera; web-share"
+                  allowFullScreen
+                  referrerPolicy="no-referrer"
+                />
+              ))}
+
+            {/* Smooth branded loading overlay — eliminates jarring blank white flash */}
+            {isBusy && (
+              <div
+                className={`absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 transition-opacity duration-300 ${
+                  resolving
+                    ? 'bg-[#090806] text-amber-100'
+                    : 'bg-[#fbfaf7]/92 backdrop-blur-[2px] text-slate-800 pointer-events-none'
+                }`}
+              >
+                <div
+                  className={`w-12 h-12 rounded-2xl flex items-center justify-center border ${
+                    resolving
+                      ? 'bg-amber-500/12 border-amber-400/35'
+                      : 'bg-white border-slate-200 shadow-sm'
+                  }`}
+                >
+                  <RefreshCw
+                    className={`w-5 h-5 animate-spin ${
+                      resolving ? 'text-amber-400' : 'text-amber-600'
+                    }`}
+                  />
+                </div>
+                <div className="text-center px-6">
+                  <p className="font-display text-sm font-extrabold tracking-wide">
+                    {resolving ? `Opening ${app.name}...` : `Loading ${app.name}...`}
+                  </p>
+                  <p
+                    className={`text-[11px] font-medium mt-0.5 ${
+                      resolving ? 'text-slate-400' : 'text-slate-500'
+                    }`}
+                  >
+                    Secure hidden viewer active
+                  </p>
+                </div>
+              </div>
+            )}
+          </>
         )}
 
         {/* Blocked Telegram / WhatsApp Toast */}

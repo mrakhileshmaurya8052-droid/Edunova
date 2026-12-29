@@ -165,6 +165,18 @@ export function checkSubmissionAccess(
     };
   }
 
+  if (submission.expiresAt) {
+    const expMs = Date.parse(submission.expiresAt);
+    if (Number.isFinite(expMs) && expMs < Date.now()) {
+      return {
+        allowed: false,
+        reason: 'blocked',
+        message:
+          'Aapka plan expire ho gaya hai. Renew karne ke liye Admin se Telegram par sampark karein.',
+      };
+    }
+  }
+
   const boundId = (submission.deviceId || '').trim();
   const isLocked = submission.deviceLocked !== false && deviceLockEnabled;
 

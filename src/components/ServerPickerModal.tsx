@@ -1,4 +1,4 @@
-import React from 'react';
+import React, {useEffect} from 'react';
 import {ArrowRight, X} from 'lucide-react';
 import {AppItem, ServerLink} from '../types';
 import {AppLogoMark} from './AppLogoMark';
@@ -14,6 +14,19 @@ export const ServerPickerModal: React.FC<ServerPickerModalProps> = ({
   onSelectServer,
   onClose,
 }) => {
+  useEffect(() => {
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [onClose]);
+
   const servers: ServerLink[] =
     Array.isArray(app.servers) && app.servers.length > 0
       ? app.servers.filter((s) => s && (s.url?.trim() || s.id?.trim()))
@@ -24,7 +37,7 @@ export const ServerPickerModal: React.FC<ServerPickerModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/68 backdrop-blur-[2px] flex items-end justify-center"
+      className="fixed inset-0 z-50 bg-black/68 backdrop-blur-[2px] flex items-end justify-center overscroll-none"
       role="dialog"
       aria-modal="true"
       aria-label={`Select server for ${app.name}`}
@@ -67,7 +80,7 @@ export const ServerPickerModal: React.FC<ServerPickerModalProps> = ({
                       : 'bg-emerald-100 text-emerald-800'
                   }`}
                 >
-                  {isVip ? 'VIP ACCESS' : 'FREE ACCESS'}
+                  {isVip ? 'VIP UNLOCKED' : 'UNLOCKED'}
                 </span>
               </div>
             </div>
@@ -84,17 +97,17 @@ export const ServerPickerModal: React.FC<ServerPickerModalProps> = ({
         </div>
 
         <p className="text-xs text-slate-600 mt-4">
-          Pick a server below — it opens inside the app in full screen.
+          Pick a server below — opens smoothly inside the secure hidden viewer.
         </p>
 
         {/* Server Rows */}
-        <div className="mt-3.5 space-y-2.5 max-h-[50dvh] overflow-y-auto">
+        <div className="mt-3.5 space-y-2.5 max-h-[50dvh] overflow-y-auto overscroll-contain">
           {servers.map((srv, idx) => (
             <button
               key={srv.id || `srv-${idx}`}
               type="button"
               onClick={() => onSelectServer(srv)}
-              className="w-full rounded-2xl bg-white hover:bg-amber-50/70 border border-slate-200/90 hover:border-amber-400/70 px-3.5 py-3 flex items-center justify-between gap-3 text-left shadow-sm transition-colors cursor-pointer"
+              className="w-full rounded-2xl bg-white hover:bg-amber-50/70 active:scale-[0.99] border border-slate-200/90 hover:border-amber-400/70 px-3.5 py-3 flex items-center justify-between gap-3 text-left shadow-sm transition-all cursor-pointer"
             >
               <div className="flex items-center gap-3 min-w-0">
                 <span className="w-9 h-9 rounded-xl bg-amber-100/80 border border-amber-300/60 text-amber-800 font-display text-xs font-extrabold flex items-center justify-center shrink-0 tabular-nums">
@@ -106,7 +119,7 @@ export const ServerPickerModal: React.FC<ServerPickerModalProps> = ({
                   </p>
                   <p className="text-[11px] font-semibold text-emerald-700 flex items-center gap-1.5 mt-0.5">
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 inline-block" />
-                    <span>Ready · In-app player</span>
+                    <span>Ready · secure in-app player</span>
                   </p>
                 </div>
               </div>

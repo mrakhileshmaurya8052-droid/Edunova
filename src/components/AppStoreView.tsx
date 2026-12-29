@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowUpRight,
   Bell,
+  Bookmark,
   BookOpen,
   CheckCircle2,
   ClipboardCheck,
@@ -110,11 +111,36 @@ export const AppStoreView: React.FC<AppStoreViewProps> = ({
   onRefresh,
   onLogout,
 }) => {
-  const [activeCategory, setActiveCategory] = useState<'ALL' | StoreCategory>('ALL');
+  const [activeCategory, setActiveCategory] = useState<'ALL' | 'SAVED' | StoreCategory>('ALL');
   const [search, setSearch] = useState('');
   const [refreshing, setRefreshing] = useState(false);
   const [showNotice, setShowNotice] = useState(false);
   const [dismissedBroadcastAt, setDismissedBroadcastAt] = useState<string>('');
+  const [savedIds, setSavedIds] = useState<string[]>(() => {
+    try {
+      const raw = window.localStorage.getItem('ksl_saved_apps_v1');
+      const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+      return Array.isArray(parsed)
+        ? parsed.filter((x): x is string => typeof x === 'string')
+        : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const toggleSaved = (id: string) => {
+    setSavedIds((prev) => {
+      const next = prev.includes(id)
+        ? prev.filter((x) => x !== id)
+        : [...prev, id];
+      try {
+        window.localStorage.setItem('ksl_saved_apps_v1', JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  };
   const broadcast = settings.broadcast;
   const broadcastKey = broadcast?.updatedAt || broadcast?.title || '';
   const showBroadcast =
@@ -141,21 +167,32 @@ export const AppStoreView: React.FC<AppStoreViewProps> = ({
     return map;
   }, [enabledApps]);
 
+  const savedCount = useMemo(
+    () => enabledApps.filter((a) => savedIds.includes(a.id)).length,
+    [enabledApps, savedIds]
+  );
+
   const query = search.trim().toLowerCase();
 
   const filteredBySearch = useMemo(() => {
-    if (!query) return enabledApps;
-    return enabledApps.filter(
+    const base =
+      activeCategory === 'SAVED'
+        ? enabledApps.filter((a) => savedIds.includes(a.id))
+        : enabledApps;
+    if (!query) return base;
+    return base.filter(
       (a) =>
         a.name.toLowerCase().includes(query) ||
         (a.subtitle || '').toLowerCase().includes(query) ||
         (a.category || '').toLowerCase().includes(query)
     );
-  }, [enabledApps, query]);
+  }, [activeCategory, enabledApps, query, savedIds]);
 
   const visibleSections = useMemo(() => {
     const targetCats: StoreCategory[] =
-      activeCategory === 'ALL' ? STORE_CATEGORIES : [activeCategory];
+      activeCategory === 'ALL' || activeCategory === 'SAVED'
+        ? STORE_CATEGORIES
+        : [activeCategory];
     return targetCats
       .map((category) => ({
         category,
@@ -352,6 +389,28 @@ export const AppStoreView: React.FC<AppStoreViewProps> = ({
               ALL
             </button>
 
+            <button
+              type="button"
+              onClick={() => setActiveCategory('SAVED')}
+              className={`shrink-0 min-h-[38px] px-3.5 rounded-full font-display text-xs font-extrabold uppercase tracking-wide flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+                activeCategory === 'SAVED'
+                  ? 'bg-gradient-to-r from-amber-300 via-amber-400 to-orange-500 text-slate-950 shadow-[0_6px_18px_-4px_rgba(245,158,11,0.65)]'
+                  : 'bg-[#16130e] border border-white/12 text-slate-200 hover:border-amber-400/40'
+              }`}
+            >
+              <Bookmark className="w-3.5 h-3.5 shrink-0" />
+              <span>SAVED</span>
+              <span
+                className={`text-[10px] px-1.5 py-0.5 rounded-full tabular-nums ${
+                  activeCategory === 'SAVED'
+                    ? 'bg-black/20 text-slate-950'
+                    : 'bg-white/10 text-amber-300'
+                }`}
+              >
+                {savedCount}
+              </span>
+            </button>
+
             {STORE_CATEGORIES.map((cat) => {
               const meta = CATEGORY_META[cat];
               const Icon = meta.icon;
@@ -389,12 +448,18 @@ export const AppStoreView: React.FC<AppStoreViewProps> = ({
         {visibleSections.length === 0 ? (
           <div className="rounded-[22px] bg-[#14110c] border border-white/10 py-14 px-5 text-center">
             <p className="font-display text-base font-bold text-slate-200">
-              {apps.length === 0 ? 'New apps coming soon' : 'No items found'}
+              {apps.length === 0
+                ? 'New apps coming soon'
+                : activeCategory === 'SAVED'
+                  ? 'No saved apps yet'
+                  : 'No items found'}
             </p>
             <p className="text-xs text-slate-400 mt-1">
               {apps.length === 0
                 ? 'Apps added from the Admin Panel will appear here automatically.'
-                : 'Try clearing your search or selecting another category.'}
+                : activeCategory === 'SAVED'
+                  ? 'Tap the bookmark icon on any app card to save it here for quick access.'
+                  : 'Try clearing your search or selecting another category.'}
             </p>
           </div>
         ) : (
@@ -438,6 +503,21 @@ export const AppStoreView: React.FC<AppStoreViewProps> = ({
                                 VIP
                               </span>
                             )}
+                            <button
+                              type="button"
+                              onClick={() => toggleSaved(app.id)}
+                              aria-label={savedIds.includes(app.id) ? 'Remove from saved' : 'Save app'}
+                              className={`absolute top-2.5 right-2.5 w-7 h-7 rounded-full border flex items-center justify-center cursor-pointer transition-colors ${
+                                savedIds.includes(app.id)
+                                  ? 'bg-amber-400/20 border-amber-400/60 text-amber-300'
+                                  : 'bg-black/35 border-white/10 text-slate-400 hover:text-amber-200'
+                              }`}
+                            >
+                              <Bookmark
+                                className="w-3.5 h-3.5"
+                                fill={savedIds.includes(app.id) ? 'currentColor' : 'none'}
+                              />
+                            </button>
 
                             <button
                               type="button"
@@ -523,7 +603,24 @@ export const AppStoreView: React.FC<AppStoreViewProps> = ({
                                     </p>
                                   )}
                                 </div>
-                                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                                <div className="flex items-center gap-1.5 shrink-0 mt-0.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleSaved(item.id)}
+                                    aria-label={savedIds.includes(item.id) ? 'Remove from saved' : 'Save item'}
+                                    className={`w-7 h-7 rounded-full border flex items-center justify-center cursor-pointer transition-colors ${
+                                      savedIds.includes(item.id)
+                                        ? 'bg-amber-400/20 border-amber-400/60 text-amber-300'
+                                        : 'bg-white/6 border-white/10 text-slate-400 hover:text-amber-200'
+                                    }`}
+                                  >
+                                    <Bookmark
+                                      className="w-3.5 h-3.5"
+                                      fill={savedIds.includes(item.id) ? 'currentColor' : 'none'}
+                                    />
+                                  </button>
+                                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                                </div>
                               </div>
 
                               <button

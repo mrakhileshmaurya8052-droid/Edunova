@@ -9,11 +9,63 @@
  *  - Real-time active members presence via lightweight `heartbeat`.
  */
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 const STATE_KEY = 'edunova_cloud_state_v1';
 const PRESENCE_KEY = 'ksl_active_presence_v1';
 const ACTIVE_WINDOW_MS = 3 * 60 * 1000;
 const TOKEN_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+const DEFAULT_ADMIN_PASSCODE = 'Shivkumari872@';
+
+const DEFAULT_FALLBACK_SETTINGS: Record<string, unknown> = {
+  appName: 'Khatu Shyam Learning',
+  entryTitle: 'Khatu Shyam Learning',
+  entrySubtitle: 'Education Must Be Free For Everyone',
+  popupText:
+    'Khatu Shyam Learning Official Portal · Complete verification to unlock all study sections',
+  limitedOfferText: 'LIMITED OFFER',
+  referRewardText: 'Refer & Earn ₹50',
+  referNote:
+    'Apne dosto ko Khatu Shyam Learning share karein aur har verified join par reward paayein. Support ke liye Telegram par message karein.',
+  showPopupCheckmark: true,
+  gateEnabled: true,
+  deviceLockEnabled: true,
+  blockSocialLinks: true,
+  securityShieldEnabled: true,
+  watermarkEnabled: false,
+  accessCode: 'KSL2026',
+  adminCode: DEFAULT_ADMIN_PASSCODE,
+  paymentAmount: '199',
+  upiId: 'khatushyam@upi',
+  upiPayeeName: 'Khatu Shyam Learning',
+  telegramText:
+    'Latest Batch Alerts & Daily Notes ke liye Telegram join karein · Khatu Shyam Learning Official Updates',
+  telegramLink: 'https://t.me/Cheatestbatchwallah',
+  telegramSupportLink: 'https://t.me/Cheatestbatchwallah',
+  showTelegramStrip: true,
+  webDownloadUrl: '',
+  ownerName: 'Khatu Shyam Learning',
+  ownerNote:
+    'Official approval help, device reset requests, and daily batch updates directly on Telegram.',
+  footerText: 'Khatu Shyam Learning · Official Education Hub',
+  maintenanceMode: false,
+  maintenanceTitle: 'App Under Maintenance',
+  maintenanceMessage:
+    'Hum app ko aur fast aur better bana rahe hain. Kripya thodi der baad wapas check karein — latest updates ke liye Telegram join karein.',
+  maintenanceEta: '',
+};
+
+function createDefaultState(): StoredState {
+  return {
+    settings: {...DEFAULT_FALLBACK_SETTINGS},
+    apps: [],
+    submissions: [],
+    auditLogs: [],
+    appStats: {totals: {}, daily: {}},
+  };
+}
 
 // Session signing key: uses SESSION_SECRET, KV token derivative, or persisted server-only secret
 const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
@@ -517,21 +569,81 @@ interface LocalKvAdapter {
   set: (key: string, value: string) => Promise<void>;
 }
 
-function getLocalKv(): LocalKvAdapter | null {
-  return (
-    (globalThis as unknown as {__KSL_LOCAL_KV__?: LocalKvAdapter})
-      .__KSL_LOCAL_KV__ ?? null
-  );
+const FALLBACK_DATA_FILES = [
+  path.resolve(process.cwd(), '.ksl-cloud-state.json'),
+  path.join(os.tmpdir(), 'ksl-cloud-state.json'),
+];
+
+function createBuiltInFallbackKv(): LocalKvAdapter {
+  const memory = new Map<string, string>();
+  let activeFile: string | null = null;
+
+  for (const filePath of FALLBACK_DATA_FILES) {
+    try {
+      if (fs.existsSync(filePath)) {
+        const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<
+          string,
+          unknown
+        >;
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+          for (const [k, v] of Object.entries(raw)) {
+            if (typeof v === 'string') memory.set(k, v);
+          }
+          activeFile = filePath;
+          break;
+        }
+      }
+    } catch {
+      // Try next storage path
+    }
+  }
+
+  const persist = () => {
+    const serialized = JSON.stringify(Object.fromEntries(memory.entries()));
+    const targets = activeFile ? [activeFile, ...FALLBACK_DATA_FILES] : FALLBACK_DATA_FILES;
+    for (const filePath of targets) {
+      try {
+        fs.writeFileSync(filePath, serialized, 'utf8');
+        activeFile = filePath;
+        return;
+      } catch {
+        // Read-only filesystem path; try next fallback (e.g. os.tmpdir())
+      }
+    }
+  };
+
+  if (!memory.has(STATE_KEY)) {
+    memory.set(STATE_KEY, JSON.stringify(createDefaultState()));
+    persist();
+  }
+
+  return {
+    async get(key: string) {
+      return memory.get(key) ?? null;
+    },
+    async set(key: string, value: string) {
+      memory.set(key, value);
+      persist();
+    },
+  };
 }
 
-function getRedisConfig(): {url: string; token: string} | null {
+function getOrCreateFallbackKv(): LocalKvAdapter {
+  const g = globalThis as unknown as {__KSL_LOCAL_KV__?: LocalKvAdapter};
+  if (!g.__KSL_LOCAL_KV__) {
+    g.__KSL_LOCAL_KV__ = createBuiltInFallbackKv();
+  }
+  return g.__KSL_LOCAL_KV__;
+}
+
+function getRedisConfig(): {url: string; token: string} {
   const url =
     process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '';
   const token =
     process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '';
   if (url && token) return {url: url.replace(/\/+$/, ''), token};
-  if (getLocalKv()) return {url: '__local__', token: ''};
-  return null;
+  getOrCreateFallbackKv();
+  return {url: '__local__', token: ''};
 }
 
 function safeParseJson<T>(raw: unknown): T | null {
@@ -582,8 +694,7 @@ async function redisCommand(
   command: string[]
 ): Promise<{result?: unknown; error?: string}> {
   if (config.url === '__local__') {
-    const localKv = getLocalKv();
-    if (!localKv) throw new Error('Local KV unavailable');
+    const localKv = getOrCreateFallbackKv();
     const [op, key, val] = command;
     if (op === 'GET') {
       return {result: await localKv.get(key)};
@@ -672,17 +783,20 @@ export default async function handler(req: ReqLike, res: ResLike) {
   }
 
   const config = getRedisConfig();
-  if (!config) {
-    res.status(200).json({configured: false, state: null, activeMembers: null});
-    return;
-  }
-
   const signingSecret = await getSigningSecret(config);
   const isAdmin = verifyAdminToken(req, signingSecret);
 
   try {
     if (req.method === 'GET') {
-      const state = await redisGet(config, STATE_KEY);
+      let state = await redisGet(config, STATE_KEY);
+      if (!state) {
+        state = createDefaultState();
+        try {
+          await redisSet(config, STATE_KEY, state);
+        } catch {
+          // Return default state even if read-only storage skips seed write
+        }
+      }
       let activeMembers = 0;
       try {
         activeMembers = await getActiveMembersCount(config, state);
@@ -727,31 +841,29 @@ export default async function handler(req: ReqLike, res: ResLike) {
           typeof existing?.settings?.adminCode === 'string'
             ? existing.settings.adminCode.trim()
             : '';
-        const expected = envPass || storedPass;
+        const expected = envPass || storedPass || DEFAULT_ADMIN_PASSCODE;
 
         if (!expected || !timingSafeStringMatch(entered, expected)) {
           res.status(401).json({configured: true, error: 'Invalid admin passcode'});
           return;
         }
         const token = signAdminToken(signingSecret);
-        if (existing) {
-          const updated: StoredState = {
-            ...existing,
-            auditLogs: appendAudit(existing, {
-              action: 'Admin Login',
-              category: 'auth',
-              detail: 'Verified passcode session started',
-            }),
-          };
-          await redisSet(config, STATE_KEY, updated);
-          res.status(200).json({configured: true, token, state: updated});
-          return;
-        }
-        res.status(200).json({
-          configured: true,
-          token,
-          state: existing,
-        });
+        const baseState = existing ?? createDefaultState();
+        const updated: StoredState = {
+          ...baseState,
+          settings: {
+            ...DEFAULT_FALLBACK_SETTINGS,
+            ...baseState.settings,
+            adminCode: storedPass || DEFAULT_ADMIN_PASSCODE,
+          },
+          auditLogs: appendAudit(baseState, {
+            action: 'Admin Login',
+            category: 'auth',
+            detail: 'Verified passcode session started',
+          }),
+        };
+        await redisSet(config, STATE_KEY, updated);
+        res.status(200).json({configured: true, token, state: updated});
         return;
       }
 
@@ -829,11 +941,8 @@ export default async function handler(req: ReqLike, res: ResLike) {
 
       // Public payment submission (always forces status='pending' and blocked=false for non-admin callers)
       if (body.action === 'submitPayment') {
-        const existing: StoredState = (await redisGet(config, STATE_KEY)) ?? {
-          settings: {},
-          apps: [],
-          submissions: [],
-        };
+        const existing: StoredState =
+          (await redisGet(config, STATE_KEY)) ?? createDefaultState();
         const sub = body.submission;
         if (!sub || typeof sub.id !== 'string' || !sub.id.trim()) {
           res.status(400).json({configured: true, error: 'Invalid submission'});
@@ -980,11 +1089,8 @@ export default async function handler(req: ReqLike, res: ResLike) {
         return;
       }
 
-      const existing: StoredState = (await redisGet(config, STATE_KEY)) ?? {
-        settings: {},
-        apps: [],
-        submissions: [],
-      };
+      const existing: StoredState =
+        (await redisGet(config, STATE_KEY)) ?? createDefaultState();
       let next: StoredState = existing;
 
       switch (body.action) {

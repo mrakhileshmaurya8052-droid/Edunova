@@ -97,57 +97,99 @@ function buildHeaders(includeJson = false): Record<string, string> {
   return headers;
 }
 
+const RETRYABLE_ACTIONS = new Set<CloudAction['action']>([
+  'adminLogin',
+  'checkStatus',
+  'heartbeat',
+  'submitPayment',
+]);
+
 export async function fetchCloudState(): Promise<CloudResponse> {
-  try {
-    const resp = await fetch('/api/store', {
-      method: 'GET',
-      cache: 'no-store',
-      credentials: 'same-origin',
-      headers: buildHeaders(false),
-    });
-    const contentType = resp.headers.get('content-type') || '';
-    if (!resp.ok) {
-      return {
-        configured: false,
-        state: null,
-        error: `HTTP ${resp.status}`,
-      };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const resp = await fetch('/api/store', {
+        method: 'GET',
+        cache: 'no-store',
+        credentials: 'same-origin',
+        headers: buildHeaders(false),
+      });
+      const contentType = resp.headers.get('content-type') || '';
+      if (!resp.ok) {
+        if ((resp.status === 502 || resp.status === 503 || resp.status === 504) && attempt === 0) {
+          await new Promise((r) => setTimeout(r, 350));
+          continue;
+        }
+        return {
+          configured: false,
+          state: null,
+          error: `HTTP ${resp.status}`,
+        };
+      }
+      if (!contentType.includes('application/json')) {
+        return {
+          configured: false,
+          state: null,
+          error: resp.redirected ? 'Auth redirect' : 'Non-JSON response',
+        };
+      }
+      const data = (await resp.json()) as CloudResponse;
+      if (!data.configured && !data.error) {
+        return {
+          ...data,
+          error: 'Server storage unavailable. Kripya Retry karein.',
+        };
+      }
+      return data;
+    } catch {
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 350));
+        continue;
+      }
+      return {configured: false, state: null, error: 'Network error'};
     }
-    if (!contentType.includes('application/json')) {
-      return {
-        configured: false,
-        state: null,
-        error: resp.redirected ? 'Auth redirect' : 'Non-JSON response',
-      };
-    }
-    const data = (await resp.json()) as CloudResponse;
-    if (!data.configured && !data.error) {
-      return {...data, error: 'KV_REST_API_URL not set'};
-    }
-    return data;
-  } catch {
-    return {configured: false, state: null, error: 'Network error'};
   }
+  return {configured: false, state: null, error: 'Network error'};
 }
 
 export async function postCloudAction(payload: CloudAction): Promise<CloudResponse> {
-  try {
-    const resp = await fetch('/api/store', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: buildHeaders(true),
-      body: JSON.stringify(payload),
-    });
-    const contentType = resp.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) {
-      return {configured: false, state: null, error: `HTTP ${resp.status}`};
+  const maxAttempts = RETRYABLE_ACTIONS.has(payload.action) ? 2 : 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const resp = await fetch('/api/store', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: buildHeaders(true),
+        body: JSON.stringify(payload),
+      });
+      if (
+        (resp.status === 502 || resp.status === 503 || resp.status === 504) &&
+        attempt + 1 < maxAttempts
+      ) {
+        await new Promise((r) => setTimeout(r, 350));
+        continue;
+      }
+      const contentType = resp.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        return {configured: false, state: null, error: `HTTP ${resp.status}`};
+      }
+      const data = (await resp.json()) as CloudResponse;
+      if (!data.configured && !data.error) {
+        return {
+          ...data,
+          error: 'Server storage unavailable. Kripya Retry karein.',
+        };
+      }
+      if (resp.status === 401 && data.configured) {
+        return {...data, error: data.error || 'Admin login required'};
+      }
+      return data;
+    } catch {
+      if (attempt + 1 < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 350));
+        continue;
+      }
+      return {configured: false, state: null, error: 'Network error'};
     }
-    const data = (await resp.json()) as CloudResponse;
-    if (resp.status === 401 && data.configured) {
-      return {...data, error: data.error || 'Admin login required'};
-    }
-    return data;
-  } catch {
-    return {configured: false, state: null, error: 'Network error'};
   }
+  return {configured: false, state: null, error: 'Network error'};
 }

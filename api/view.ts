@@ -18,7 +18,10 @@
  */
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
+import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 
 const STATE_KEY = 'edunova_cloud_state_v1';
 const MAX_REDIRECTS = 3;
@@ -291,21 +294,49 @@ interface LocalKvAdapter {
   get: (key: string) => Promise<string | null>;
 }
 
-function getLocalKv(): LocalKvAdapter | null {
-  return (
-    (globalThis as unknown as {__KSL_LOCAL_KV__?: LocalKvAdapter})
-      .__KSL_LOCAL_KV__ ?? null
-  );
+const FALLBACK_DATA_FILES = [
+  path.resolve(process.cwd(), '.ksl-cloud-state.json'),
+  path.join(os.tmpdir(), 'ksl-cloud-state.json'),
+];
+
+function readFallbackKey(key: string): string | null {
+  for (const filePath of FALLBACK_DATA_FILES) {
+    try {
+      if (fs.existsSync(filePath)) {
+        const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<
+          string,
+          unknown
+        >;
+        if (raw && typeof raw[key] === 'string') {
+          return raw[key] as string;
+        }
+      }
+    } catch {
+      // Try next path
+    }
+  }
+  return null;
 }
 
-function getRedisConfig(): {url: string; token: string} | null {
+function getLocalKv(): LocalKvAdapter {
+  const registered = (
+    globalThis as unknown as {__KSL_LOCAL_KV__?: LocalKvAdapter}
+  ).__KSL_LOCAL_KV__;
+  if (registered) return registered;
+  return {
+    async get(key: string) {
+      return readFallbackKey(key);
+    },
+  };
+}
+
+function getRedisConfig(): {url: string; token: string} {
   const url =
     process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '';
   const token =
     process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '';
   if (url && token) return {url: url.replace(/\/+$/, ''), token};
-  if (getLocalKv()) return {url: '__local__', token: ''};
-  return null;
+  return {url: '__local__', token: ''};
 }
 
 function safeParseState(raw: unknown): StoredState | null {

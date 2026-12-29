@@ -39,8 +39,6 @@ export default function App() {
     syncMode,
     syncError,
     lastSyncedAt,
-    firebaseUser,
-    isFirestoreAdmin,
     unlockAccess,
     logoutSession,
     submitPayment,
@@ -149,8 +147,6 @@ export default function App() {
         syncMode={syncMode}
         syncError={syncError}
         lastSyncedAt={lastSyncedAt}
-        isFirestoreAdmin={isFirestoreAdmin}
-        firebaseUserEmail={firebaseUser?.email ?? null}
         onRefresh={refreshFromStorage}
         onAdminStateLoaded={applyAdminLoginState}
         onManualApprove={manualApproveByPhone}

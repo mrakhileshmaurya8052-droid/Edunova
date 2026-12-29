@@ -23,7 +23,6 @@ import {
   ImagePlus,
   LayoutDashboard,
   Lock,
-  LogOut,
   Megaphone,
   Palette,
   Pencil,
@@ -48,20 +47,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import {
-  browserPopupRedirectResolver,
-  signInWithPopup,
-  signInWithRedirect,
-  signOut,
-} from 'firebase/auth';
 import {GENERATED_ASSETS} from '../data/defaults';
-import {
-  ADMIN_EMAIL,
-  auth,
-  googleProvider,
-  isSameOriginAuthProxyHost,
-  shouldPreferRedirectAuth,
-} from '../lib/firebase';
 import {SyncMode} from '../store/useEduNovaStore';
 import {
   AppItem,
@@ -108,8 +94,6 @@ interface AdminPanelProps {
   syncMode: SyncMode;
   syncError?: string | null;
   lastSyncedAt: string | null;
-  isFirestoreAdmin?: boolean;
-  firebaseUserEmail?: string | null;
   onRefresh: () => Promise<unknown>;
   onAdminStateLoaded?: (rawState: Partial<EduNovaState>) => void;
   onManualApprove: (
@@ -222,8 +206,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   syncMode,
   syncError,
   lastSyncedAt,
-  isFirestoreAdmin = false,
-  firebaseUserEmail = null,
   onRefresh,
   onAdminStateLoaded,
   onManualApprove,
@@ -259,7 +241,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [showPasscode, setShowPasscode] = useState(false);
   const [authError, setAuthError] = useState('');
   const [loggingIn, setLoggingIn] = useState(false);
-  const [googleLoggingIn, setGoogleLoggingIn] = useState(false);
 
   const [tab, setTab] = useState<AdminTab>('overview');
   const [draft, setDraft] = useState<EduNovaSettings>(settings);
@@ -303,15 +284,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     error?: string;
   } | null>(null);
 
-  // Automatically enter Admin Panel when verified Google Admin session is active
-  useEffect(() => {
-    if (isFirestoreAdmin && !authenticated) {
-      setAuthenticated(true);
-      setAuthError('');
-      setDraft(settings);
-    }
-  }, [isFirestoreAdmin, authenticated, settings]);
-
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
@@ -320,32 +292,24 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       }
     };
     const onAuthExpired = (ev: Event) => {
-      if (isFirestoreAdmin) return;
       const detail = (ev as CustomEvent<string>).detail;
       setAuthenticated(false);
       setAuthError(
         detail ||
-          'Admin session expire ho gaya. Kripya dubara login karein.'
+          'Admin session expire ho gaya. Kripya dubara passcode enter karein.'
       );
-    };
-    const onAuthError = (ev: Event) => {
-      const detail = (ev as CustomEvent<string>).detail;
-      if (detail) setAuthError(detail);
     };
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('ksl-admin-auth-expired', onAuthExpired);
-    window.addEventListener('ksl-admin-auth-error', onAuthError);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('ksl-admin-auth-expired', onAuthExpired);
-      window.removeEventListener('ksl-admin-auth-error', onAuthError);
     };
-  }, [isFirestoreAdmin]);
+  }, []);
 
-  // Keep Admin Panel live: Firestore onSnapshot updates instantly when signed in via Google,
-  // so only run the 4s fallback poll when using passcode-only mode.
+  // Keep Admin Panel instantly live: refresh immediately on tab open & every 4s while visible
   useEffect(() => {
-    if (!authenticated || isFirestoreAdmin) return;
+    if (!authenticated) return;
     if (tab === 'members' || tab === 'overview') {
       void onRefresh();
     }
@@ -355,7 +319,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       }
     }, 4000);
     return () => window.clearInterval(timer);
-  }, [authenticated, isFirestoreAdmin, tab, onRefresh]);
+  }, [authenticated, tab, onRefresh]);
 
   // Hidden file input refs
   const qrInputRef = useRef<HTMLInputElement | null>(null);
@@ -414,96 +378,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     } finally {
       setLoggingIn(false);
     }
-  };
-
-  const handleGoogleAdminLogin = async () => {
-    if (googleLoggingIn || loggingIn) return;
-    setGoogleLoggingIn(true);
-    setAuthError('');
-    try {
-      // On mobile browsers & installed PWAs over our same-origin /__/auth proxy,
-      // redirect avoids Chrome Custom Tab popup state loss ("requested action is invalid").
-      if (shouldPreferRedirectAuth()) {
-        await signInWithRedirect(
-          auth,
-          googleProvider,
-          browserPopupRedirectResolver
-        );
-        return;
-      }
-
-      const cred = await signInWithPopup(
-        auth,
-        googleProvider,
-        browserPopupRedirectResolver
-      );
-      const email = (cred.user.email || '').toLowerCase();
-      if (!cred.user.emailVerified || email !== ADMIN_EMAIL.toLowerCase()) {
-        await signOut(auth);
-        setAuthError(
-          `Sirf authorized admin Google account (${ADMIN_EMAIL}) allowed hai.`
-        );
-        return;
-      }
-      setDraft(settings);
-      setAuthError('');
-      setAuthenticated(true);
-    } catch (err) {
-      const code = (err as {code?: string})?.code || '';
-      const canFallbackToRedirect =
-        isSameOriginAuthProxyHost() &&
-        (() => {
-          try {
-            return window.self === window.top;
-          } catch {
-            return false;
-          }
-        })();
-
-      if (
-        canFallbackToRedirect &&
-        (code === 'auth/popup-blocked' ||
-          code === 'auth/operation-not-supported-in-this-environment' ||
-          code === 'auth/bad-request' ||
-          code === 'auth/web-storage-unsupported')
-      ) {
-        await signInWithRedirect(
-          auth,
-          googleProvider,
-          browserPopupRedirectResolver
-        );
-        return;
-      }
-
-      if (
-        code === 'auth/popup-closed-by-user' ||
-        code === 'auth/cancelled-popup-request'
-      ) {
-        setAuthError('Google sign-in cancel ho gaya. Dubara try karein.');
-      } else if (code === 'auth/popup-blocked') {
-        setAuthError(
-          'Browser ne popup block kar diya. Popup allow karke dubara try karein.'
-        );
-      } else {
-        setAuthError(
-          code
-            ? `Google sign-in fail hua (${code}). Kripya dubara try karein.`
-            : 'Google sign-in nahi ho paya. Kripya dubara try karein.'
-        );
-      }
-    } finally {
-      setGoogleLoggingIn(false);
-    }
-  };
-
-  const handleGoogleSignOut = async () => {
-    try {
-      await signOut(auth);
-    } catch {
-      // Ignore sign-out error
-    }
-    clearAdminBearerToken();
-    setAuthenticated(false);
   };
 
   const handleExit = () => {
@@ -788,75 +662,56 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </p>
           </div>
 
-          <div className="space-y-4">
-            <button
-              type="button"
-              disabled={googleLoggingIn || loggingIn}
-              onClick={() => void handleGoogleAdminLogin()}
-              className="w-full min-h-[48px] rounded-full bg-white hover:bg-slate-100 text-slate-950 font-display text-sm font-extrabold flex items-center justify-center gap-2.5 shadow-[0_10px_28px_-10px_rgba(255,255,255,0.45)] cursor-pointer disabled:opacity-70"
-            >
-              <ShieldCheck className="w-4 h-4 text-emerald-600" />
-              {googleLoggingIn
-                ? 'Signing in...'
-                : 'Sign in with Google (Permanent Cloud)'}
-            </button>
-
-            <div className="flex items-center gap-3 text-[10px] font-bold uppercase tracking-widest text-slate-500">
-              <div className="h-px flex-1 bg-white/10" />
-              <span>or passcode</span>
-              <div className="h-px flex-1 bg-white/10" />
-            </div>
-
-            <form onSubmit={(e) => void handleLogin(e)} className="space-y-4">
-              <div className="relative">
-                <input
-                  type={showPasscode ? 'text' : 'password'}
-                  value={passcode}
-                  onChange={(e) => {
-                    setPasscode(e.target.value);
-                    setAuthError('');
-                  }}
-                  placeholder="Enter Admin Passcode"
-                  className="w-full min-h-[48px] rounded-2xl bg-black/60 border border-amber-500/35 focus:border-amber-400 pl-4 pr-11 text-sm font-bold text-white placeholder:text-slate-500 outline-none"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPasscode((v) => !v)}
-                  aria-label="Toggle passcode visibility"
-                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-amber-300 cursor-pointer"
-                >
-                  {showPasscode ? (
-                    <EyeOff className="w-4 h-4" />
-                  ) : (
-                    <Eye className="w-4 h-4" />
-                  )}
-                </button>
-              </div>
-
-              {authError && (
-                <p className="text-xs font-bold text-rose-300 text-center">
-                  {authError}
-                </p>
-              )}
-
-              <button
-                type="submit"
-                disabled={loggingIn || googleLoggingIn}
-                className="w-full min-h-[48px] rounded-full bg-gradient-to-r from-amber-300 via-amber-400 to-orange-500 text-slate-950 font-display text-sm font-extrabold uppercase tracking-wider shadow-[0_10px_28px_-8px_rgba(245,158,11,0.75)] cursor-pointer disabled:opacity-70"
-              >
-                {loggingIn ? 'Unlocking...' : 'Unlock Admin Panel'}
-              </button>
-
+          <form onSubmit={(e) => void handleLogin(e)} className="space-y-4">
+            <div className="relative">
+              <input
+                type={showPasscode ? 'text' : 'password'}
+                value={passcode}
+                onChange={(e) => {
+                  setPasscode(e.target.value);
+                  setAuthError('');
+                }}
+                placeholder="Enter Admin Passcode"
+                autoFocus
+                className="w-full min-h-[48px] rounded-2xl bg-black/60 border border-amber-500/35 focus:border-amber-400 pl-4 pr-11 text-sm font-bold text-white placeholder:text-slate-500 outline-none"
+              />
               <button
                 type="button"
-                onClick={handleExit}
-                className="w-full min-h-[40px] rounded-full bg-white/6 hover:bg-white/10 text-xs font-bold text-slate-300 flex items-center justify-center gap-1.5 cursor-pointer"
+                onClick={() => setShowPasscode((v) => !v)}
+                aria-label="Toggle passcode visibility"
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-amber-300 cursor-pointer"
               >
-                <ArrowLeft className="w-3.5 h-3.5" />
-                Back to App
+                {showPasscode ? (
+                  <EyeOff className="w-4 h-4" />
+                ) : (
+                  <Eye className="w-4 h-4" />
+                )}
               </button>
-            </form>
-          </div>
+            </div>
+
+            {authError && (
+              <p className="text-xs font-bold text-rose-300 text-center">
+                {authError}
+              </p>
+            )}
+
+            <button
+              type="submit"
+              disabled={loggingIn}
+              className="w-full min-h-[48px] rounded-full bg-gradient-to-r from-amber-300 via-amber-400 to-orange-500 text-slate-950 font-display text-sm font-extrabold uppercase tracking-wider shadow-[0_10px_28px_-8px_rgba(245,158,11,0.75)] cursor-pointer disabled:opacity-70"
+            >
+              {loggingIn ? 'Unlocking...' : 'Unlock Admin Panel'}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleExit}
+              className="w-full min-h-[40px] rounded-full bg-white/6 hover:bg-white/10 text-xs font-bold text-slate-300 flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              Back to App
+            </button>
+          </form>
         </div>
       </div>
     );
@@ -904,12 +759,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               <p className="text-[10px] text-emerald-400 font-bold flex items-center gap-1.5">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 inline-block animate-pulse" />
                 <span>
-                  {activeMembers} Live •{' '}
-                  {isFirestoreAdmin
-                    ? 'Cloud DB Live'
-                    : syncMode === 'cloud'
-                      ? 'Cloud Live'
-                      : 'Connecting...'}
+                  {activeMembers} Live • {syncMode === 'cloud' ? 'Cloud Live' : 'Connecting...'}
                 </span>
               </p>
             </div>
@@ -933,17 +783,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin text-amber-400' : ''}`} />
               <span className="hidden sm:inline">Sync</span>
             </button>
-            {isFirestoreAdmin && (
-              <button
-                type="button"
-                onClick={() => void handleGoogleSignOut()}
-                title={firebaseUserEmail ? `Sign out (${firebaseUserEmail})` : 'Sign out'}
-                aria-label="Sign out Google admin"
-                className="min-h-[36px] px-2.5 rounded-xl bg-white/8 hover:bg-rose-500/25 border border-white/10 text-xs font-bold text-slate-200 hover:text-rose-200 flex items-center gap-1.5 cursor-pointer"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-              </button>
-            )}
             <button
               type="button"
               onClick={handleExit}
@@ -3039,11 +2878,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               <p className="text-[11px] text-slate-400">
                 Last Synced:{' '}
                 {lastSyncedAt ? formatShortDate(lastSyncedAt) : 'Just now'} • Mode:{' '}
-                {isFirestoreAdmin
-                  ? 'Cloud DB Live (Firestore)'
-                  : syncMode === 'cloud'
-                    ? 'Cloud Live'
-                    : 'Connecting...'}
+                {syncMode === 'cloud' ? 'Cloud Live' : 'Connecting...'}
               </p>
             </div>
 

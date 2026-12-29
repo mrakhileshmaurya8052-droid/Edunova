@@ -48,9 +48,20 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import {signInWithPopup, signOut} from 'firebase/auth';
+import {
+  browserPopupRedirectResolver,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
+} from 'firebase/auth';
 import {GENERATED_ASSETS} from '../data/defaults';
-import {ADMIN_EMAIL, auth, googleProvider} from '../lib/firebase';
+import {
+  ADMIN_EMAIL,
+  auth,
+  googleProvider,
+  isSameOriginAuthProxyHost,
+  shouldPreferRedirectAuth,
+} from '../lib/firebase';
 import {SyncMode} from '../store/useEduNovaStore';
 import {
   AppItem,
@@ -317,11 +328,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           'Admin session expire ho gaya. Kripya dubara login karein.'
       );
     };
+    const onAuthError = (ev: Event) => {
+      const detail = (ev as CustomEvent<string>).detail;
+      if (detail) setAuthError(detail);
+    };
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('ksl-admin-auth-expired', onAuthExpired);
+    window.addEventListener('ksl-admin-auth-error', onAuthError);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('ksl-admin-auth-expired', onAuthExpired);
+      window.removeEventListener('ksl-admin-auth-error', onAuthError);
     };
   }, [isFirestoreAdmin]);
 
@@ -404,7 +421,22 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setGoogleLoggingIn(true);
     setAuthError('');
     try {
-      const cred = await signInWithPopup(auth, googleProvider);
+      // On mobile browsers & installed PWAs over our same-origin /__/auth proxy,
+      // redirect avoids Chrome Custom Tab popup state loss ("requested action is invalid").
+      if (shouldPreferRedirectAuth()) {
+        await signInWithRedirect(
+          auth,
+          googleProvider,
+          browserPopupRedirectResolver
+        );
+        return;
+      }
+
+      const cred = await signInWithPopup(
+        auth,
+        googleProvider,
+        browserPopupRedirectResolver
+      );
       const email = (cred.user.email || '').toLowerCase();
       if (!cred.user.emailVerified || email !== ADMIN_EMAIL.toLowerCase()) {
         await signOut(auth);
@@ -418,6 +450,31 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       setAuthenticated(true);
     } catch (err) {
       const code = (err as {code?: string})?.code || '';
+      const canFallbackToRedirect =
+        isSameOriginAuthProxyHost() &&
+        (() => {
+          try {
+            return window.self === window.top;
+          } catch {
+            return false;
+          }
+        })();
+
+      if (
+        canFallbackToRedirect &&
+        (code === 'auth/popup-blocked' ||
+          code === 'auth/operation-not-supported-in-this-environment' ||
+          code === 'auth/bad-request' ||
+          code === 'auth/web-storage-unsupported')
+      ) {
+        await signInWithRedirect(
+          auth,
+          googleProvider,
+          browserPopupRedirectResolver
+        );
+        return;
+      }
+
       if (
         code === 'auth/popup-closed-by-user' ||
         code === 'auth/cancelled-popup-request'
@@ -428,7 +485,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           'Browser ne popup block kar diya. Popup allow karke dubara try karein.'
         );
       } else {
-        setAuthError('Google sign-in nahi ho paya. Kripya dubara try karein.');
+        setAuthError(
+          code
+            ? `Google sign-in fail hua (${code}). Kripya dubara try karein.`
+            : 'Google sign-in nahi ho paya. Kripya dubara try karein.'
+        );
       }
     } finally {
       setGoogleLoggingIn(false);

@@ -181,6 +181,78 @@ async function startServer() {
     }
   });
 
+  const FIREBASE_AUTH_ORIGIN = 'https://gen-lang-client-0442544308.firebaseapp.com';
+  app.use(/^\/__\/(auth|firebase)(\/.*)?$/, async (req, res) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'POST') {
+      res.status(405).send('Method not allowed');
+      return;
+    }
+    try {
+      const upstreamUrl = new URL(req.originalUrl, FIREBASE_AUTH_ORIGIN);
+      if (upstreamUrl.origin !== FIREBASE_AUTH_ORIGIN) {
+        res.status(400).send('Invalid auth path');
+        return;
+      }
+
+      const fwdHeaders: Record<string, string> = {};
+      const passHeaders = ['accept', 'accept-language', 'content-type', 'cookie', 'user-agent'];
+      for (const h of passHeaders) {
+        const v = req.headers[h];
+        if (typeof v === 'string' && v) fwdHeaders[h] = v;
+      }
+
+      let body: string | undefined;
+      if (req.method === 'POST' && req.body) {
+        body =
+          typeof req.body === 'string' ? req.body : JSON.stringify(req.body);
+      }
+
+      const upstreamRes = await fetch(upstreamUrl.toString(), {
+        method: req.method,
+        headers: fwdHeaders,
+        body,
+        redirect: 'manual',
+      });
+
+      res.status(upstreamRes.status);
+      const copyHeaders = ['content-type', 'cache-control', 'pragma', 'expires'];
+      for (const h of copyHeaders) {
+        const v = upstreamRes.headers.get(h);
+        if (v) res.setHeader(h, v);
+      }
+      const location = upstreamRes.headers.get('location');
+      if (location) {
+        res.setHeader(
+          'location',
+          location.replace(
+            new RegExp(`^${FIREBASE_AUTH_ORIGIN.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/__/`),
+            '/__/'
+          )
+        );
+      }
+      const setCookies =
+        typeof (upstreamRes.headers as unknown as {getSetCookie?: () => string[]})
+          .getSetCookie === 'function'
+          ? (upstreamRes.headers as unknown as {getSetCookie: () => string[]}).getSetCookie()
+          : [];
+      if (setCookies.length > 0) {
+        res.setHeader('set-cookie', setCookies);
+      }
+
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      const buf = Buffer.from(await upstreamRes.arrayBuffer());
+      res.send(buf);
+    } catch (err) {
+      console.error('[auth-proxy]', err instanceof Error ? err.message : err);
+      if (!res.headersSent) {
+        res.status(502).send('Unable to reach authentication service');
+      }
+    }
+  });
+
   const isProd = process.env.NODE_ENV === 'production';
   const distDir = path.resolve(process.cwd(), 'dist');
 
@@ -193,7 +265,7 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     app.use(express.static(distDir));
-    app.get(/^(?!\/api\/).*/, (_req, res) => {
+    app.get(/^(?!\/(?:api|__)\/).*/, (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

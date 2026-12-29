@@ -1,5 +1,12 @@
 import {initializeApp} from 'firebase/app';
-import {getAuth, GoogleAuthProvider} from 'firebase/auth';
+import {
+  browserLocalPersistence,
+  browserPopupRedirectResolver,
+  browserSessionPersistence,
+  GoogleAuthProvider,
+  indexedDBLocalPersistence,
+  initializeAuth,
+} from 'firebase/auth';
 import {
   doc,
   getDocFromServer,
@@ -9,10 +16,51 @@ import firebaseConfig from '../../firebase-applet-config.json';
 
 export const ADMIN_EMAIL = 'mrakhileshmaurya8052@gmail.com';
 
-const app = initializeApp(firebaseConfig);
+export function isSameOriginAuthProxyHost(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname.toLowerCase();
+  return /^ais-(dev|pre|mob)-77hny5qtj5agdhw33nms7b-141797511176\.asia-east1\.run\.app$/.test(
+    host
+  );
+}
+
+export function shouldPreferRedirectAuth(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (!isSameOriginAuthProxyHost()) return false;
+  // Inside an iframe (e.g. desktop preview pane), Google blocks framing so keep popup
+  try {
+    if (window.self !== window.top) return false;
+  } catch {
+    return false;
+  }
+  const ua = navigator.userAgent || '';
+  const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(
+    ua
+  );
+  const isStandalone =
+    window.matchMedia?.('(display-mode: standalone)').matches ||
+    (navigator as Navigator & {standalone?: boolean}).standalone === true;
+  return isMobile || isStandalone;
+}
+
+const runtimeConfig = {
+  ...firebaseConfig,
+  authDomain: isSameOriginAuthProxyHost()
+    ? window.location.hostname
+    : firebaseConfig.authDomain,
+};
+
+const app = initializeApp(runtimeConfig);
 // Pass explicit provisioned firestoreDatabaseId — never rely on (default)
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-export const auth = getAuth(app);
+export const auth = initializeAuth(app, {
+  persistence: [
+    indexedDBLocalPersistence,
+    browserLocalPersistence,
+    browserSessionPersistence,
+  ],
+  popupRedirectResolver: browserPopupRedirectResolver,
+});
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({prompt: 'select_account'});
 

@@ -22,7 +22,7 @@ async function clearStaleCachesAndSW(): Promise<void> {
   }
 }
 
-const APP_CACHE_VERSION = 'ksl_v15_firestore_live';
+const APP_CACHE_VERSION = 'ksl_v16_auth_fix';
 
 if (import.meta.env.PROD) {
   // Flush any older cached bundle (such as earlier overlay builds) once per browser

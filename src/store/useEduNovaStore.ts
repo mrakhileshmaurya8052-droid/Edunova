@@ -23,7 +23,13 @@ import {
 } from '../utils/cloudSync';
 import {deleteCookie, getCookie, setCookie} from '../utils/cookies';
 import {getDeviceProfile} from '../utils/deviceLock';
-import {onAuthStateChanged, User} from 'firebase/auth';
+import {
+  browserPopupRedirectResolver,
+  getRedirectResult,
+  onAuthStateChanged,
+  signOut,
+  User,
+} from 'firebase/auth';
 import {
   ADMIN_EMAIL,
   auth,
@@ -428,9 +434,32 @@ export function useEduNovaStore() {
     return stateRef.current;
   }, [applyLocalState, commitSession]);
 
-  // Firebase Auth readiness & connection check
+  // Firebase Auth readiness, redirect-result completion & connection check
   useEffect(() => {
     void testFirestoreConnection();
+    void getRedirectResult(auth, browserPopupRedirectResolver)
+      .then(async (cred) => {
+        if (!cred?.user) return;
+        const email = (cred.user.email || '').toLowerCase();
+        if (!cred.user.emailVerified || email !== ADMIN_EMAIL.toLowerCase()) {
+          await signOut(auth);
+          window.dispatchEvent(
+            new CustomEvent('ksl-admin-auth-error', {
+              detail: `Sirf authorized admin Google account (${ADMIN_EMAIL}) allowed hai.`,
+            })
+          );
+        }
+      })
+      .catch((err) => {
+        const code = (err as {code?: string})?.code || '';
+        window.dispatchEvent(
+          new CustomEvent('ksl-admin-auth-error', {
+            detail: code
+              ? `Google sign-in fail hua (${code}). Kripya dubara try karein.`
+              : 'Google sign-in nahi ho paya. Kripya dubara try karein.',
+          })
+        );
+      });
     const unsub = onAuthStateChanged(auth, (u) => {
       setFirebaseUser(u);
       setFirebaseAuthReady(true);

@@ -59,7 +59,7 @@ export default defineConfig(() => {
           clientsClaim: true,
           cleanupOutdatedCaches: true,
           navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/api\//, /^\/assets\//, /^\/src\//, /\.[a-zA-Z0-9]+$/],
+          navigateFallbackDenylist: [/^\/api\//, /^\/__\//, /^\/assets\//, /^\/src\//, /\.[a-zA-Z0-9]+$/],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

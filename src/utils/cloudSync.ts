@@ -53,6 +53,7 @@ export interface CloudResponse {
   token?: string;
   state: Partial<EduNovaState> | null;
   submission?: PaymentSubmission | null;
+  deleted?: boolean;
   activeMembers?: number | null;
   healthResults?: LinkHealthResult[];
   modeResult?: {

@@ -41,15 +41,26 @@ function createLocalKvAdapter(): LocalKvAdapter {
   loadFromDisk(true);
 
   const persist = () => {
+    const serialized = JSON.stringify(Object.fromEntries(memory.entries()));
+    const tmpPath = `${DATA_FILE}.tmp.${process.pid}.${Date.now()}.${Math.random()
+      .toString(36)
+      .slice(2, 6)}`;
     try {
-      fs.writeFileSync(
-        DATA_FILE,
-        JSON.stringify(Object.fromEntries(memory.entries())),
-        'utf8'
-      );
+      fs.writeFileSync(tmpPath, serialized, 'utf8');
+      fs.renameSync(tmpPath, DATA_FILE);
       lastMtimeMs = fs.statSync(DATA_FILE).mtimeMs;
     } catch {
-      // Read-only filesystem fallback stays in memory
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // Ignore cleanup errors
+      }
+      try {
+        fs.writeFileSync(DATA_FILE, serialized, 'utf8');
+        lastMtimeMs = fs.statSync(DATA_FILE).mtimeMs;
+      } catch {
+        // Read-only filesystem fallback stays in memory
+      }
     }
   };
 

@@ -55,6 +55,7 @@ import {
   ApprovalStatus,
   AuditLogEntry,
   EduNovaSettings,
+  EduNovaState,
   HeroSlide,
   LinkHealthResult,
   PaymentSubmission,
@@ -94,6 +95,7 @@ interface AdminPanelProps {
   syncError?: string | null;
   lastSyncedAt: string | null;
   onRefresh: () => Promise<unknown>;
+  onAdminStateLoaded?: (rawState: Partial<EduNovaState>) => void;
   onManualApprove: (
     name: string,
     phone: string,
@@ -205,6 +207,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   syncError,
   lastSyncedAt,
   onRefresh,
+  onAdminStateLoaded,
   onManualApprove,
   onBulkApprovePending,
   onBulkUnlockAllDevices,
@@ -346,13 +349,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       }
       setAdminBearerToken(cloudRes.token);
       setAuthError('');
+      if (cloudRes.state) {
+        onAdminStateLoaded?.(cloudRes.state);
+      }
       if (cloudRes.state?.settings) {
         setDraft((prev) => ({...prev, ...cloudRes.state!.settings}));
       } else {
         setDraft(settings);
       }
       setAuthenticated(true);
-      await onRefresh();
+      if (!cloudRes.state) {
+        await onRefresh();
+      }
     } finally {
       setLoggingIn(false);
     }

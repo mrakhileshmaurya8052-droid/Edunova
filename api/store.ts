@@ -217,12 +217,31 @@ interface StoredState {
   settings: Record<string, unknown>;
   apps: Array<Record<string, unknown>>;
   submissions: Array<Record<string, unknown>>;
+  deletedSubmissionIds?: string[];
   auditLogs?: AuditLogRecord[];
   appStats?: AppStatsRecord;
 }
 
 const MAX_AUDIT_LOGS = 150;
 const MAX_DAILY_STATS = 60;
+const MAX_DELETED_IDS = 200;
+
+function appendDeletedIds(state: StoredState, ids: string[]): string[] {
+  const prev = Array.isArray(state.deletedSubmissionIds)
+    ? state.deletedSubmissionIds
+    : [];
+  const merged = [...ids.filter(Boolean), ...prev];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const id of merged) {
+    if (!seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+    if (out.length >= MAX_DELETED_IDS) break;
+  }
+  return out;
+}
 
 function appendAudit(
   state: StoredState,
@@ -634,8 +653,12 @@ function createBuiltInFallbackKv(): LocalKvAdapter {
       ? [activeFile, ...FALLBACK_DATA_FILES]
       : FALLBACK_DATA_FILES;
     for (const filePath of targets) {
+      const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random()
+        .toString(36)
+        .slice(2, 6)}`;
       try {
-        fs.writeFileSync(filePath, serialized, 'utf8');
+        fs.writeFileSync(tmpPath, serialized, 'utf8');
+        fs.renameSync(tmpPath, filePath);
         activeFile = filePath;
         try {
           lastMtimeMs = fs.statSync(filePath).mtimeMs;
@@ -644,7 +667,23 @@ function createBuiltInFallbackKv(): LocalKvAdapter {
         }
         return;
       } catch {
-        // Read-only filesystem path; try next fallback (e.g. os.tmpdir())
+        try {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        } catch {
+          // Ignore cleanup errors
+        }
+        try {
+          fs.writeFileSync(filePath, serialized, 'utf8');
+          activeFile = filePath;
+          try {
+            lastMtimeMs = fs.statSync(filePath).mtimeMs;
+          } catch {
+            // Ignore stat errors
+          }
+          return;
+        } catch {
+          // Read-only filesystem path; try next fallback (e.g. os.tmpdir())
+        }
       }
     }
   };
@@ -709,6 +748,9 @@ function safeParseObject(raw: unknown): StoredState | null {
       obj.settings && typeof obj.settings === 'object' ? obj.settings : {},
     apps: Array.isArray(obj.apps) ? obj.apps : [],
     submissions: Array.isArray(obj.submissions) ? obj.submissions : [],
+    deletedSubmissionIds: Array.isArray(obj.deletedSubmissionIds)
+      ? obj.deletedSubmissionIds.filter((x): x is string => typeof x === 'string').slice(0, MAX_DELETED_IDS)
+      : [],
     auditLogs: Array.isArray(obj.auditLogs) ? obj.auditLogs : [],
     appStats:
       obj.appStats &&
@@ -986,12 +1028,24 @@ export default async function handler(req: ReqLike, res: ResLike) {
           return;
         }
         const existing = await redisGet(config, STATE_KEY);
-        const matched = safeId
-          ? (existing?.submissions ?? []).find((s) => String(s.id) === safeId)
-          : (existing?.submissions ?? []).find((s) => normalizePhone(s.phone) === digits);
+        const list = existing?.submissions ?? [];
+        const matchedById = safeId
+          ? list.find((s) => String(s.id) === safeId)
+          : undefined;
+        // Fallback to phone if ID changed (e.g. admin re-approved or quick-added same phone)
+        const matched =
+          matchedById ??
+          (digits.length === 10
+            ? list.find((s) => normalizePhone(s.phone) === digits)
+            : undefined);
+        const deletedIds = Array.isArray(existing?.deletedSubmissionIds)
+          ? existing.deletedSubmissionIds
+          : [];
+        const deleted = Boolean(!matched && safeId && deletedIds.includes(safeId));
         res.status(200).json({
           configured: true,
           submission: matched ? sanitizeSubmissionForOwner(matched) : null,
+          deleted,
         });
         return;
       }
@@ -1262,6 +1316,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
             next = {
               ...existing,
               submissions: existing.submissions.filter((s) => s.id !== body.id),
+              deletedSubmissionIds: appendDeletedIds(existing, [body.id]),
               auditLogs: appendAudit(existing, {
                 action: 'Member Deleted',
                 category: 'members',
@@ -1281,8 +1336,10 @@ export default async function handler(req: ReqLike, res: ResLike) {
             const nowIso = new Date().toISOString();
             const plus30d = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
             let nextSubs = existing.submissions;
+            let nextDeleted = existing.deletedSubmissionIds ?? [];
             if (op === 'delete') {
               nextSubs = existing.submissions.filter((s) => !idSet.has(String(s.id)));
+              nextDeleted = appendDeletedIds(existing, Array.from(idSet));
             } else {
               nextSubs = existing.submissions.map((s) => {
                 if (!idSet.has(String(s.id))) return s;
@@ -1316,6 +1373,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
             next = {
               ...existing,
               submissions: nextSubs,
+              deletedSubmissionIds: nextDeleted,
               auditLogs: appendAudit(existing, {
                 action: `Bulk Members: ${op}`,
                 category: 'members',

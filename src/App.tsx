@@ -69,6 +69,7 @@ export default function App() {
     resetAppsToDefault,
     factoryResetAll,
     refreshFromStorage,
+    applyAdminLoginState,
     getFreshSubmissions: _unusedFresh,
     checkStatusByPhone,
     exportBackupJson,
@@ -147,6 +148,7 @@ export default function App() {
         syncError={syncError}
         lastSyncedAt={lastSyncedAt}
         onRefresh={refreshFromStorage}
+        onAdminStateLoaded={applyAdminLoginState}
         onManualApprove={manualApproveByPhone}
         onBulkApprovePending={bulkApprovePending}
         onBulkUnlockAllDevices={bulkUnlockAllDevices}

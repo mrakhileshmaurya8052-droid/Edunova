@@ -9,6 +9,8 @@ import {
 
 // Held strictly in JS memory (never written to localStorage / sessionStorage)
 let adminBearerToken = '';
+let lastCloudError = '';
+let lastCloudStatus = 0;
 
 export function setAdminBearerToken(token: string) {
   adminBearerToken = token.trim();
@@ -22,8 +24,31 @@ export function hasAdminBearerToken(): boolean {
   return Boolean(adminBearerToken);
 }
 
+export function getLastCloudError(): string {
+  return lastCloudError;
+}
+
+export function getLastCloudStatus(): number {
+  return lastCloudStatus;
+}
+
+function recordCloudOutcome(status: number, error?: string) {
+  lastCloudStatus = status;
+  lastCloudError = error ? error.trim() : '';
+}
+
+function notifyAuthExpired(message: string) {
+  clearAdminBearerToken();
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('ksl-admin-auth-expired', {detail: message})
+    );
+  }
+}
+
 export interface CloudResponse {
   configured: boolean;
+  status?: number;
   isAdmin?: boolean;
   token?: string;
   state: Partial<EduNovaState> | null;
@@ -102,6 +127,9 @@ const RETRYABLE_ACTIONS = new Set<CloudAction['action']>([
   'checkStatus',
   'heartbeat',
   'submitPayment',
+  'updateSubmission',
+  'updateSubmissionStatus',
+  'bulkUpdateSubmissions',
 ]);
 
 export async function fetchCloudState(): Promise<CloudResponse> {
@@ -119,36 +147,44 @@ export async function fetchCloudState(): Promise<CloudResponse> {
           await new Promise((r) => setTimeout(r, 350));
           continue;
         }
+        const errMsg = `HTTP ${resp.status}`;
+        recordCloudOutcome(resp.status, errMsg);
         return {
           configured: false,
+          status: resp.status,
           state: null,
-          error: `HTTP ${resp.status}`,
+          error: errMsg,
         };
       }
       if (!contentType.includes('application/json')) {
+        const errMsg = resp.redirected ? 'Auth redirect' : 'Non-JSON response';
+        recordCloudOutcome(resp.status, errMsg);
         return {
           configured: false,
+          status: resp.status,
           state: null,
-          error: resp.redirected ? 'Auth redirect' : 'Non-JSON response',
+          error: errMsg,
         };
       }
       const data = (await resp.json()) as CloudResponse;
       if (!data.configured && !data.error) {
-        return {
-          ...data,
-          error: 'Server storage unavailable. Kripya Retry karein.',
-        };
+        const errMsg = 'Server storage unavailable. Kripya Retry karein.';
+        recordCloudOutcome(resp.status, errMsg);
+        return {...data, status: resp.status, error: errMsg};
       }
-      return data;
+      recordCloudOutcome(resp.status, data.error);
+      return {...data, status: resp.status};
     } catch {
       if (attempt === 0) {
         await new Promise((r) => setTimeout(r, 350));
         continue;
       }
-      return {configured: false, state: null, error: 'Network error'};
+      recordCloudOutcome(0, 'Network error');
+      return {configured: false, status: 0, state: null, error: 'Network error'};
     }
   }
-  return {configured: false, state: null, error: 'Network error'};
+  recordCloudOutcome(0, 'Network error');
+  return {configured: false, status: 0, state: null, error: 'Network error'};
 }
 
 export async function postCloudAction(payload: CloudAction): Promise<CloudResponse> {
@@ -170,26 +206,46 @@ export async function postCloudAction(payload: CloudAction): Promise<CloudRespon
       }
       const contentType = resp.headers.get('content-type') || '';
       if (!contentType.includes('application/json')) {
-        return {configured: false, state: null, error: `HTTP ${resp.status}`};
+        const errMsg =
+          resp.status === 413
+            ? 'Data size too large. Please delete old large screenshots or compress.'
+            : `HTTP ${resp.status}`;
+        recordCloudOutcome(resp.status, errMsg);
+        return {configured: false, status: resp.status, state: null, error: errMsg};
       }
       const data = (await resp.json()) as CloudResponse;
       if (!data.configured && !data.error) {
-        return {
-          ...data,
-          error: 'Server storage unavailable. Kripya Retry karein.',
-        };
+        const errMsg = 'Server storage unavailable. Kripya Retry karein.';
+        recordCloudOutcome(resp.status, errMsg);
+        return {...data, status: resp.status, error: errMsg};
       }
       if (resp.status === 401 && data.configured) {
-        return {...data, error: data.error || 'Admin login required'};
+        const errMsg =
+          payload.action === 'adminLogin'
+            ? data.error || 'Invalid admin passcode'
+            : 'Admin session expire ho gaya. Kripya dubara passcode enter karein.';
+        recordCloudOutcome(401, errMsg);
+        if (payload.action !== 'adminLogin') {
+          notifyAuthExpired(errMsg);
+        }
+        return {...data, status: 401, error: errMsg};
       }
-      return data;
+      if (!resp.ok && !data.error) {
+        const errMsg = `HTTP ${resp.status}`;
+        recordCloudOutcome(resp.status, errMsg);
+        return {...data, status: resp.status, error: errMsg};
+      }
+      recordCloudOutcome(resp.status, data.error);
+      return {...data, status: resp.status};
     } catch {
       if (attempt + 1 < maxAttempts) {
         await new Promise((r) => setTimeout(r, 350));
         continue;
       }
-      return {configured: false, state: null, error: 'Network error'};
+      recordCloudOutcome(0, 'Network error');
+      return {configured: false, status: 0, state: null, error: 'Network error'};
     }
   }
-  return {configured: false, state: null, error: 'Network error'};
+  recordCloudOutcome(0, 'Network error');
+  return {configured: false, status: 0, state: null, error: 'Network error'};
 }

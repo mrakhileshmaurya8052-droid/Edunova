@@ -86,12 +86,29 @@ function getStaticSigningSecret(): string {
 }
 
 async function getSigningSecret(
-  config: {url: string; token: string} | null
+  config: {url: string; token: string} | null,
+  forceRefresh = false,
+  adminPassHint = ''
 ): Promise<string> {
-  if (cachedSigningSecret) return cachedSigningSecret;
+  if (!forceRefresh && cachedSigningSecret) return cachedSigningSecret;
   const staticSecret = getStaticSigningSecret();
   if (staticSecret) {
     cachedSigningSecret = staticSecret;
+    return cachedSigningSecret;
+  }
+  // On multi-instance serverless platforms without Redis/SESSION_SECRET, derive a
+  // deterministic HMAC key from the server passcode + host so sibling Lambdas agree.
+  if (process.env.VERCEL === '1' && config?.url === '__local__') {
+    const passSeed = (adminPassHint || process.env.ADMIN_PASSCODE || DEFAULT_ADMIN_PASSCODE).trim();
+    const hostSeed = (
+      process.env.VERCEL_PROJECT_PRODUCTION_URL ||
+      process.env.VERCEL_URL ||
+      'ksl-vercel'
+    ).trim();
+    cachedSigningSecret = crypto
+      .createHash('sha256')
+      .update(`ksl-serverless-admin-v1:${hostSeed}:${passSeed}`)
+      .digest('hex');
     return cachedSigningSecret;
   }
   if (config) {
@@ -577,34 +594,54 @@ const FALLBACK_DATA_FILES = [
 function createBuiltInFallbackKv(): LocalKvAdapter {
   const memory = new Map<string, string>();
   let activeFile: string | null = null;
+  let lastMtimeMs = 0;
 
-  for (const filePath of FALLBACK_DATA_FILES) {
-    try {
-      if (fs.existsSync(filePath)) {
+  const loadFromDisk = (force = false) => {
+    const candidates = activeFile
+      ? [activeFile, ...FALLBACK_DATA_FILES]
+      : FALLBACK_DATA_FILES;
+    for (const filePath of candidates) {
+      try {
+        if (!fs.existsSync(filePath)) continue;
+        const stat = fs.statSync(filePath);
+        if (!force && filePath === activeFile && stat.mtimeMs === lastMtimeMs) {
+          return;
+        }
         const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<
           string,
           unknown
         >;
         if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+          memory.clear();
           for (const [k, v] of Object.entries(raw)) {
             if (typeof v === 'string') memory.set(k, v);
           }
           activeFile = filePath;
-          break;
+          lastMtimeMs = stat.mtimeMs;
+          return;
         }
+      } catch {
+        // Try next storage path
       }
-    } catch {
-      // Try next storage path
     }
-  }
+  };
+
+  loadFromDisk(true);
 
   const persist = () => {
     const serialized = JSON.stringify(Object.fromEntries(memory.entries()));
-    const targets = activeFile ? [activeFile, ...FALLBACK_DATA_FILES] : FALLBACK_DATA_FILES;
+    const targets = activeFile
+      ? [activeFile, ...FALLBACK_DATA_FILES]
+      : FALLBACK_DATA_FILES;
     for (const filePath of targets) {
       try {
         fs.writeFileSync(filePath, serialized, 'utf8');
         activeFile = filePath;
+        try {
+          lastMtimeMs = fs.statSync(filePath).mtimeMs;
+        } catch {
+          // Ignore stat errors
+        }
         return;
       } catch {
         // Read-only filesystem path; try next fallback (e.g. os.tmpdir())
@@ -619,9 +656,11 @@ function createBuiltInFallbackKv(): LocalKvAdapter {
 
   return {
     async get(key: string) {
+      loadFromDisk(false);
       return memory.get(key) ?? null;
     },
     async set(key: string, value: string) {
+      loadFromDisk(false);
       memory.set(key, value);
       persist();
     },
@@ -783,8 +822,22 @@ export default async function handler(req: ReqLike, res: ResLike) {
   }
 
   const config = getRedisConfig();
-  const signingSecret = await getSigningSecret(config);
-  const isAdmin = verifyAdminToken(req, signingSecret);
+  let signingSecret = await getSigningSecret(config);
+  let isAdmin = verifyAdminToken(req, signingSecret);
+  // If a Bearer header was provided but failed against cached secret (e.g. after
+  // secret sync across workers), refresh from storage once before rejecting.
+  if (!isAdmin && headerValue(req, 'authorization').toLowerCase().startsWith('bearer ')) {
+    let passHint = '';
+    if (process.env.VERCEL === '1' && config.url === '__local__') {
+      const existingForSecret = await redisGet(config, STATE_KEY).catch(() => null);
+      passHint =
+        typeof existingForSecret?.settings?.adminCode === 'string'
+          ? existingForSecret.settings.adminCode.trim()
+          : '';
+    }
+    signingSecret = await getSigningSecret(config, true, passHint);
+    isAdmin = verifyAdminToken(req, signingSecret);
+  }
 
   try {
     if (req.method === 'GET') {
@@ -847,7 +900,11 @@ export default async function handler(req: ReqLike, res: ResLike) {
           res.status(401).json({configured: true, error: 'Invalid admin passcode'});
           return;
         }
-        const token = signAdminToken(signingSecret);
+        const tokenSecret =
+          process.env.VERCEL === '1' && config.url === '__local__'
+            ? await getSigningSecret(config, true, expected)
+            : signingSecret;
+        const token = signAdminToken(tokenSecret);
         const baseState = existing ?? createDefaultState();
         const updated: StoredState = {
           ...baseState,
@@ -999,14 +1056,31 @@ export default async function handler(req: ReqLike, res: ResLike) {
             : 'pending';
         const safeName = String(sub.name ?? '').trim().slice(0, 80) || 'Student';
 
+        const effectiveShot =
+          rawShot ||
+          (isAdmin && typeof prior?.screenshotDataUrl === 'string'
+            ? prior.screenshotDataUrl
+            : '');
+        const effectiveDeviceId =
+          deviceId ||
+          (isAdmin && typeof prior?.deviceId === 'string' ? prior.deviceId : '');
+        const effectiveDeviceLabel =
+          String(sub.deviceLabel ?? '').trim() ||
+          (isAdmin && typeof prior?.deviceLabel === 'string'
+            ? prior.deviceLabel
+            : '');
+
         const safeSub: Record<string, unknown> = {
           id: safeId,
           name: safeName,
           phone: phoneDigits,
           telegramUsername: String(sub.telegramUsername ?? '').trim().slice(0, 60),
-          screenshotDataUrl: rawShot,
+          screenshotDataUrl: effectiveShot,
           status: resolvedStatus,
-          submittedAt: nowIso,
+          submittedAt:
+            isAdmin && typeof prior?.submittedAt === 'string' && prior.submittedAt
+              ? prior.submittedAt
+              : nowIso,
           ...(isAdmin && resolvedStatus === 'approved'
             ? {
                 reviewedAt:
@@ -1015,8 +1089,8 @@ export default async function handler(req: ReqLike, res: ResLike) {
                     : nowIso,
               }
             : {}),
-          deviceId: deviceId.slice(0, 64),
-          deviceLabel: String(sub.deviceLabel ?? '').trim().slice(0, 80),
+          deviceId: effectiveDeviceId.slice(0, 64),
+          deviceLabel: effectiveDeviceLabel.slice(0, 80),
           deviceLocked: true,
           blocked: false,
         };
@@ -1095,62 +1169,91 @@ export default async function handler(req: ReqLike, res: ResLike) {
 
       switch (body.action) {
         case 'updateSubmissionStatus': {
-          if (body.id && body.status) {
-            const targetSub = existing.submissions.find((s) => s.id === body.id);
-            next = {
-              ...existing,
-              submissions: existing.submissions.map((s) =>
-                s.id === body.id
-                  ? {...s, status: body.status, reviewedAt: new Date().toISOString()}
-                  : s
-              ),
-              auditLogs: appendAudit(existing, {
-                action: `Member ${body.status}`,
-                category: 'members',
-                target: String(targetSub?.name || targetSub?.phone || body.id),
-                detail: `Status changed to ${body.status}`,
-              }),
-            };
+          const validStatus =
+            body.status === 'pending' ||
+            body.status === 'approved' ||
+            body.status === 'rejected';
+          if (!body.id || !validStatus) {
+            res.status(400).json({configured: true, error: 'Invalid member ID or status'});
+            return;
           }
+          const targetSub = existing.submissions.find((s) => s.id === body.id);
+          if (!targetSub) {
+            res.status(404).json({
+              configured: true,
+              error: 'Member request not found. Please press Sync and retry.',
+            });
+            return;
+          }
+          next = {
+            ...existing,
+            submissions: existing.submissions.map((s) =>
+              s.id === body.id
+                ? {
+                    ...s,
+                    status: body.status,
+                    ...(body.status === 'approved' ? {blocked: false} : {}),
+                    reviewedAt: new Date().toISOString(),
+                  }
+                : s
+            ),
+            auditLogs: appendAudit(existing, {
+              action: `Member ${body.status}`,
+              category: 'members',
+              target: String(targetSub.name || targetSub.phone || body.id),
+              detail: `Status changed to ${body.status}`,
+            }),
+          };
           break;
         }
         case 'updateSubmission': {
-          if (body.id && body.patch && typeof body.patch === 'object') {
-            const rawPatch = body.patch as Record<string, unknown>;
-            const allowedKeys = new Set([
-              'status',
-              'blocked',
-              'deviceId',
-              'deviceLabel',
-              'deviceLocked',
-              'adminNote',
-              'expiresAt',
-              'reviewedAt',
-            ]);
-            const safePatch: Record<string, unknown> = {};
-            for (const [k, v] of Object.entries(rawPatch)) {
-              if (!allowedKeys.has(k)) continue;
-              if (k === 'status' && v !== 'pending' && v !== 'approved' && v !== 'rejected') {
-                continue;
-              }
-              safePatch[k] = v;
-            }
-            if (Object.keys(safePatch).length > 0) {
-              const targetSub = existing.submissions.find((s) => s.id === body.id);
-              next = {
-                ...existing,
-                submissions: existing.submissions.map((s) =>
-                  s.id === body.id ? {...s, ...safePatch} : s
-                ),
-                auditLogs: appendAudit(existing, {
-                  action: 'Member Updated',
-                  category: 'members',
-                  target: String(targetSub?.name || targetSub?.phone || body.id),
-                  detail: `Fields: ${Object.keys(safePatch).join(', ')}`,
-                }),
-              };
-            }
+          if (!body.id || !body.patch || typeof body.patch !== 'object') {
+            res.status(400).json({configured: true, error: 'Invalid member update payload'});
+            return;
           }
+          const targetSub = existing.submissions.find((s) => s.id === body.id);
+          if (!targetSub) {
+            res.status(404).json({
+              configured: true,
+              error: 'Member request not found. Please press Sync and retry.',
+            });
+            return;
+          }
+          const rawPatch = body.patch as Record<string, unknown>;
+          const allowedKeys = new Set([
+            'status',
+            'blocked',
+            'deviceId',
+            'deviceLabel',
+            'deviceLocked',
+            'adminNote',
+            'expiresAt',
+            'reviewedAt',
+          ]);
+          const safePatch: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(rawPatch)) {
+            if (!allowedKeys.has(k)) continue;
+            if (k === 'status' && v !== 'pending' && v !== 'approved' && v !== 'rejected') {
+              continue;
+            }
+            safePatch[k] = v;
+          }
+          if (Object.keys(safePatch).length === 0) {
+            res.status(400).json({configured: true, error: 'No valid fields to update'});
+            return;
+          }
+          next = {
+            ...existing,
+            submissions: existing.submissions.map((s) =>
+              s.id === body.id ? {...s, ...safePatch} : s
+            ),
+            auditLogs: appendAudit(existing, {
+              action: 'Member Updated',
+              category: 'members',
+              target: String(targetSub.name || targetSub.phone || body.id),
+              detail: `Fields: ${Object.keys(safePatch).join(', ')}`,
+            }),
+          };
           break;
         }
         case 'deleteSubmission': {

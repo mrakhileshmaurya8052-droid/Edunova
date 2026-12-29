@@ -15,33 +15,30 @@ interface LocalKvAdapter {
 
 function createLocalKvAdapter(): LocalKvAdapter {
   const memory = new Map<string, string>();
+  let lastMtimeMs = 0;
 
-  try {
-    if (fs.existsSync(DATA_FILE)) {
+  const loadFromDisk = (force = false) => {
+    try {
+      if (!fs.existsSync(DATA_FILE)) return;
+      const stat = fs.statSync(DATA_FILE);
+      if (!force && stat.mtimeMs === lastMtimeMs) return;
       const raw = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')) as Record<
         string,
-        string
+        unknown
       >;
-      for (const [k, v] of Object.entries(raw)) {
-        if (typeof v === 'string') memory.set(k, v);
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        memory.clear();
+        for (const [k, v] of Object.entries(raw)) {
+          if (typeof v === 'string') memory.set(k, v);
+        }
+        lastMtimeMs = stat.mtimeMs;
       }
-    }
-  } catch {
-    // Start fresh if JSON file is corrupted
-  }
-
-  if (!memory.has(STATE_KEY)) {
-    memory.set(STATE_KEY, JSON.stringify(DEFAULT_STATE));
-    try {
-      fs.writeFileSync(
-        DATA_FILE,
-        JSON.stringify(Object.fromEntries(memory.entries())),
-        'utf8'
-      );
     } catch {
-      // Read-only filesystem fallback stays in memory
+      // Keep current in-memory state if JSON file is transiently busy/corrupted
     }
-  }
+  };
+
+  loadFromDisk(true);
 
   const persist = () => {
     try {
@@ -50,16 +47,24 @@ function createLocalKvAdapter(): LocalKvAdapter {
         JSON.stringify(Object.fromEntries(memory.entries())),
         'utf8'
       );
+      lastMtimeMs = fs.statSync(DATA_FILE).mtimeMs;
     } catch {
-      // Ignore write failures
+      // Read-only filesystem fallback stays in memory
     }
   };
 
+  if (!memory.has(STATE_KEY)) {
+    memory.set(STATE_KEY, JSON.stringify(DEFAULT_STATE));
+    persist();
+  }
+
   return {
     async get(key: string) {
+      loadFromDisk(false);
       return memory.get(key) ?? null;
     },
     async set(key: string, value: string) {
+      loadFromDisk(false);
       memory.set(key, value);
       persist();
     },

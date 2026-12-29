@@ -67,6 +67,7 @@ import {
   BulkAppOp,
   BulkSubmissionOp,
   clearAdminBearerToken,
+  getLastCloudError,
   postCloudAction,
   setAdminBearerToken,
 } from '../utils/cloudSync';
@@ -236,6 +237,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [passcode, setPasscode] = useState('');
   const [showPasscode, setShowPasscode] = useState(false);
   const [authError, setAuthError] = useState('');
+  const [loggingIn, setLoggingIn] = useState(false);
 
   const [tab, setTab] = useState<AdminTab>('overview');
   const [draft, setDraft] = useState<EduNovaSettings>(settings);
@@ -253,6 +255,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [zoomScreenshot, setZoomScreenshot] = useState<string | null>(null);
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState('');
+  const [busyMemberId, setBusyMemberId] = useState<string | null>(null);
 
   // Content & Servers state
   const [catFilter, setCatFilter] = useState<'ALL' | StoreCategory>('ALL');
@@ -285,8 +288,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         setCmdOpen((o) => !o);
       }
     };
+    const onAuthExpired = (ev: Event) => {
+      const detail = (ev as CustomEvent<string>).detail;
+      setAuthenticated(false);
+      setAuthError(
+        detail ||
+          'Admin session expire ho gaya. Kripya dubara passcode enter karein.'
+      );
+    };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('ksl-admin-auth-expired', onAuthExpired);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('ksl-admin-auth-expired', onAuthExpired);
+    };
   }, []);
 
   // Hidden file input refs
@@ -305,35 +320,42 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loggingIn) return;
     const entered = passcode.trim();
     if (!entered) {
       setAuthError('Kripya Admin Passcode enter karein.');
       return;
     }
 
-    const cloudRes = await postCloudAction({
-      action: 'adminLogin',
-      passcode: entered,
-    });
-    if (!cloudRes.configured) {
-      setAuthError(
-        cloudRes.error || 'Server se connect nahi ho paya. Kripya Retry karein.'
-      );
-      return;
-    }
-    if (!cloudRes.token) {
-      setAuthError(cloudRes.error || 'Galat Admin Passcode.');
-      return;
-    }
-    setAdminBearerToken(cloudRes.token);
+    setLoggingIn(true);
     setAuthError('');
-    await onRefresh();
-    if (cloudRes.state?.settings) {
-      setDraft((prev) => ({...prev, ...cloudRes.state!.settings}));
-    } else {
-      setDraft(settings);
+    try {
+      const cloudRes = await postCloudAction({
+        action: 'adminLogin',
+        passcode: entered,
+      });
+      if (!cloudRes.configured) {
+        setAuthError(
+          cloudRes.error || 'Server se connect nahi ho paya. Kripya Retry karein.'
+        );
+        return;
+      }
+      if (!cloudRes.token) {
+        setAuthError(cloudRes.error || 'Galat Admin Passcode.');
+        return;
+      }
+      setAdminBearerToken(cloudRes.token);
+      setAuthError('');
+      if (cloudRes.state?.settings) {
+        setDraft((prev) => ({...prev, ...cloudRes.state!.settings}));
+      } else {
+        setDraft(settings);
+      }
+      setAuthenticated(true);
+      await onRefresh();
+    } finally {
+      setLoggingIn(false);
     }
-    setAuthenticated(true);
   };
 
   const handleExit = () => {
@@ -357,9 +379,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   const handleForceSync = async () => {
     setSyncing(true);
-    await onRefresh();
-    setSyncing(false);
-    showToast('Cloud sync complete!');
+    try {
+      await onRefresh();
+      const err = getLastCloudError();
+      showToast(err ? `Sync issue: ${err}` : 'Cloud sync complete!');
+    } finally {
+      setSyncing(false);
+    }
   };
 
   // CSV export helper
@@ -558,19 +584,25 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       showToast('Sahi 10-digit mobile number daalein.');
       return;
     }
-    const ok = await onManualApprove(
-      quickName.trim() || 'VIP Student',
-      digits,
-      quickDevice.trim()
-    );
-    if (!ok) {
-      showToast('Approve failed. Please retry / re-login.');
-      return;
+    if (busyMemberId === 'quick') return;
+    setBusyMemberId('quick');
+    try {
+      const ok = await onManualApprove(
+        quickName.trim() || 'VIP Student',
+        digits,
+        quickDevice.trim()
+      );
+      if (!ok) {
+        showToast(getLastCloudError() || 'Approve failed. Please retry / re-login.');
+        return;
+      }
+      setQuickName('');
+      setQuickPhone('');
+      setQuickDevice('');
+      showToast('Member Pre-Approved!');
+    } finally {
+      setBusyMemberId(null);
     }
-    setQuickName('');
-    setQuickPhone('');
-    setQuickDevice('');
-    showToast('Member Pre-Approved!');
   };
 
   const handleUploadImage = async (
@@ -643,9 +675,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
             <button
               type="submit"
-              className="w-full min-h-[48px] rounded-full bg-gradient-to-r from-amber-300 via-amber-400 to-orange-500 text-slate-950 font-display text-sm font-extrabold uppercase tracking-wider shadow-[0_10px_28px_-8px_rgba(245,158,11,0.75)] cursor-pointer"
+              disabled={loggingIn}
+              className="w-full min-h-[48px] rounded-full bg-gradient-to-r from-amber-300 via-amber-400 to-orange-500 text-slate-950 font-display text-sm font-extrabold uppercase tracking-wider shadow-[0_10px_28px_-8px_rgba(245,158,11,0.75)] cursor-pointer disabled:opacity-70"
             >
-              Unlock Admin Panel
+              {loggingIn ? 'Unlocking...' : 'Unlock Admin Panel'}
             </button>
 
             <button
@@ -1037,7 +1070,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       showToast(
                         ok
                           ? 'All pending approved!'
-                          : 'Approve failed. Please retry.'
+                          : getLastCloudError() || 'Approve failed. Please retry.'
                       );
                     }}
                     className="min-h-[32px] px-3 rounded-full bg-emerald-500 text-slate-950 text-xs font-extrabold flex items-center gap-1 cursor-pointer"
@@ -1063,36 +1096,48 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       <div className="flex items-center gap-1.5 shrink-0">
                         <button
                           type="button"
+                          disabled={busyMemberId === s.id}
                           onClick={async () => {
-                            const ok = await onUpdateSubmissionStatus(
-                              s.id,
-                              'approved'
-                            );
-                            showToast(
-                              ok
-                                ? `${s.name} approved!`
-                                : 'Approve failed. Please retry.'
-                            );
+                            setBusyMemberId(s.id);
+                            try {
+                              const ok = await onUpdateSubmissionStatus(
+                                s.id,
+                                'approved'
+                              );
+                              showToast(
+                                ok
+                                  ? `${s.name} approved!`
+                                  : getLastCloudError() || 'Approve failed. Please retry.'
+                              );
+                            } finally {
+                              setBusyMemberId(null);
+                            }
                           }}
-                          className="w-9 h-9 rounded-xl bg-emerald-500 text-slate-950 flex items-center justify-center cursor-pointer"
+                          className="w-9 h-9 rounded-xl bg-emerald-500 text-slate-950 flex items-center justify-center cursor-pointer disabled:opacity-60"
                           title="Approve"
                         >
                           <Check className="w-4 h-4" strokeWidth={2.8} />
                         </button>
                         <button
                           type="button"
+                          disabled={busyMemberId === s.id}
                           onClick={async () => {
-                            const ok = await onUpdateSubmissionStatus(
-                              s.id,
-                              'rejected'
-                            );
-                            showToast(
-                              ok
-                                ? `${s.name} rejected.`
-                                : 'Reject failed. Please retry.'
-                            );
+                            setBusyMemberId(s.id);
+                            try {
+                              const ok = await onUpdateSubmissionStatus(
+                                s.id,
+                                'rejected'
+                              );
+                              showToast(
+                                ok
+                                  ? `${s.name} rejected.`
+                                  : getLastCloudError() || 'Reject failed. Please retry.'
+                              );
+                            } finally {
+                              setBusyMemberId(null);
+                            }
                           }}
-                          className="w-9 h-9 rounded-xl bg-rose-500/25 text-rose-200 flex items-center justify-center cursor-pointer"
+                          className="w-9 h-9 rounded-xl bg-rose-500/25 text-rose-200 flex items-center justify-center cursor-pointer disabled:opacity-60"
                           title="Reject"
                         >
                           <X className="w-4 h-4" />
@@ -1161,7 +1206,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   showToast(
                     ok
                       ? 'All pending members approved!'
-                      : 'Approve failed. Please retry.'
+                      : getLastCloudError() || 'Approve failed. Please retry.'
                   );
                 }}
                 className="min-h-[36px] px-3 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-xs font-bold text-emerald-200 flex items-center gap-1.5 cursor-pointer"
@@ -1176,7 +1221,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   showToast(
                     ok
                       ? 'All device locks cleared!'
-                      : 'Device reset failed. Please retry.'
+                      : getLastCloudError() || 'Device reset failed. Please retry.'
                   );
                 }}
                 className="min-h-[36px] px-3 rounded-full bg-sky-500/20 border border-sky-400/40 text-xs font-bold text-sky-200 flex items-center gap-1.5 cursor-pointer"
@@ -1191,7 +1236,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   showToast(
                     ok
                       ? 'All members unblocked!'
-                      : 'Unblock failed. Please retry.'
+                      : getLastCloudError() || 'Unblock failed. Please retry.'
                   );
                 }}
                 className="min-h-[36px] px-3 rounded-full bg-amber-500/18 border border-amber-400/35 text-xs font-bold text-amber-200 flex items-center gap-1.5 cursor-pointer"
@@ -1293,6 +1338,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             if (ok) {
                               showToast(`Applied ${btn.label} to ${selectedSubIds.length} member(s)`);
                               setSelectedSubIds([]);
+                            } else {
+                              showToast(getLastCloudError() || `${btn.label} failed. Please retry.`);
                             }
                           });
                         }}
@@ -1425,10 +1472,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           />
                           <button
                             type="button"
-                            onClick={() => {
-                              onUpdateSubmission(s.id, {adminNote: noteDraft});
-                              setEditingNoteId(null);
-                              showToast('Note saved!');
+                            onClick={async () => {
+                              const ok = await onUpdateSubmission(s.id, {adminNote: noteDraft});
+                              if (ok) {
+                                setEditingNoteId(null);
+                                showToast('Note saved!');
+                              } else {
+                                showToast(getLastCloudError() || 'Could not save note.');
+                              }
                             }}
                             className="min-h-[34px] px-3 rounded-lg bg-amber-400 text-slate-950 text-xs font-extrabold cursor-pointer"
                           >
@@ -1446,91 +1497,121 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       <div className="flex flex-wrap gap-1.5 pt-1">
                         <button
                           type="button"
+                          disabled={busyMemberId === s.id}
                           onClick={async () => {
-                            const ok = await onUpdateSubmission(s.id, {
-                              status: 'approved',
-                              blocked: false,
-                              reviewedAt: new Date().toISOString(),
-                            });
-                            showToast(
-                              ok
-                                ? `${s.name} approved!`
-                                : 'Approve failed. Please retry.'
-                            );
+                            setBusyMemberId(s.id);
+                            try {
+                              const ok = await onUpdateSubmission(s.id, {
+                                status: 'approved',
+                                blocked: false,
+                                reviewedAt: new Date().toISOString(),
+                              });
+                              showToast(
+                                ok
+                                  ? `${s.name} approved!`
+                                  : getLastCloudError() || 'Approve failed. Please retry.'
+                              );
+                            } finally {
+                              setBusyMemberId(null);
+                            }
                           }}
-                          className="min-h-[32px] px-2.5 rounded-lg bg-emerald-500 text-slate-950 text-[11px] font-extrabold flex items-center gap-1 cursor-pointer"
+                          className="min-h-[32px] px-2.5 rounded-lg bg-emerald-500 text-slate-950 text-[11px] font-extrabold flex items-center gap-1 cursor-pointer disabled:opacity-60"
                         >
                           <CheckCircle2 className="w-3.5 h-3.5" />
                           Approve
                         </button>
                         <button
                           type="button"
+                          disabled={busyMemberId === s.id}
                           onClick={async () => {
-                            const ok = await onUpdateSubmissionStatus(
-                              s.id,
-                              'rejected'
-                            );
-                            showToast(
-                              ok
-                                ? `${s.name} rejected.`
-                                : 'Reject failed. Please retry.'
-                            );
+                            setBusyMemberId(s.id);
+                            try {
+                              const ok = await onUpdateSubmissionStatus(
+                                s.id,
+                                'rejected'
+                              );
+                              showToast(
+                                ok
+                                  ? `${s.name} rejected.`
+                                  : getLastCloudError() || 'Reject failed. Please retry.'
+                              );
+                            } finally {
+                              setBusyMemberId(null);
+                            }
                           }}
-                          className="min-h-[32px] px-2.5 rounded-lg bg-rose-500/22 text-rose-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                          className="min-h-[32px] px-2.5 rounded-lg bg-rose-500/22 text-rose-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-60"
                         >
                           <XCircle className="w-3.5 h-3.5" />
                           Reject
                         </button>
                         <button
                           type="button"
+                          disabled={busyMemberId === s.id}
                           onClick={async () => {
-                            const ok = await onResetDeviceLock(s.id);
-                            showToast(
-                              ok
-                                ? 'Device lock reset!'
-                                : 'Reset failed. Please retry.'
-                            );
+                            setBusyMemberId(s.id);
+                            try {
+                              const ok = await onResetDeviceLock(s.id);
+                              showToast(
+                                ok
+                                  ? 'Device lock reset!'
+                                  : getLastCloudError() || 'Reset failed. Please retry.'
+                              );
+                            } finally {
+                              setBusyMemberId(null);
+                            }
                           }}
-                          className="min-h-[32px] px-2.5 rounded-lg bg-sky-500/20 text-sky-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                          className="min-h-[32px] px-2.5 rounded-lg bg-sky-500/20 text-sky-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-60"
                         >
                           <RotateCcw className="w-3 h-3" />
                           Reset Dev
                         </button>
                         <button
                           type="button"
+                          disabled={busyMemberId === s.id}
                           onClick={async () => {
-                            const cur = s.expiresAt ? Date.parse(s.expiresAt) : 0;
-                            const base = cur > Date.now() ? cur : Date.now();
-                            const ok = await onUpdateSubmission(s.id, {
-                              expiresAt: new Date(base + 30 * 86400000).toISOString(),
-                            });
-                            showToast(
-                              ok
-                                ? `${s.name} extended +30 days!`
-                                : 'Extend failed. Please retry.'
-                            );
+                            setBusyMemberId(s.id);
+                            try {
+                              const cur = s.expiresAt ? Date.parse(s.expiresAt) : 0;
+                              const base = cur > Date.now() ? cur : Date.now();
+                              const ok = await onUpdateSubmission(s.id, {
+                                expiresAt: new Date(base + 30 * 86400000).toISOString(),
+                              });
+                              showToast(
+                                ok
+                                  ? `${s.name} extended +30 days!`
+                                  : getLastCloudError() || 'Extend failed. Please retry.'
+                              );
+                            } finally {
+                              setBusyMemberId(null);
+                            }
                           }}
-                          className="min-h-[32px] px-2.5 rounded-lg bg-amber-500/20 text-amber-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                          className="min-h-[32px] px-2.5 rounded-lg bg-amber-500/20 text-amber-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-60"
                         >
                           <Calendar className="w-3 h-3" />
                           +30d
                         </button>
                         <button
                           type="button"
+                          disabled={busyMemberId === s.id}
                           onClick={async () => {
-                            const next = !(s.deviceLocked !== false);
-                            const ok = await onUpdateSubmission(s.id, {
-                              deviceLocked: next,
-                            });
-                            showToast(
-                              ok
-                                ? next
-                                  ? 'Device lock ON'
-                                  : 'Device lock OFF'
-                                : 'Update failed. Please retry.'
-                            );
+                            setBusyMemberId(s.id);
+                            try {
+                              const next = !(s.deviceLocked !== false);
+                              const ok = await onUpdateSubmission(s.id, {
+                                deviceLocked: next,
+                              });
+                              showToast(
+                                ok
+                                  ? next
+                                    ? 'Device lock ON'
+                                    : 'Device lock OFF'
+                                  : getLastCloudError() || 'Update failed. Please retry.'
+                              );
+                            } finally {
+                              setBusyMemberId(null);
+                            }
                           }}
-                          className="min-h-[32px] px-2.5 rounded-lg bg-white/8 text-slate-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                          className="min-h-[32px] px-2.5 rounded-lg bg-white/8 text-slate-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-60"
                         >
                           {s.deviceLocked !== false ? (
                             <Lock className="w-3 h-3" />
@@ -1541,20 +1622,26 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         </button>
                         <button
                           type="button"
+                          disabled={busyMemberId === s.id}
                           onClick={async () => {
-                            const next = !s.blocked;
-                            const ok = await onUpdateSubmission(s.id, {
-                              blocked: next,
-                            });
-                            showToast(
-                              ok
-                                ? next
-                                  ? 'User blocked!'
-                                  : 'User unblocked!'
-                                : 'Update failed. Please retry.'
-                            );
+                            setBusyMemberId(s.id);
+                            try {
+                              const next = !s.blocked;
+                              const ok = await onUpdateSubmission(s.id, {
+                                blocked: next,
+                              });
+                              showToast(
+                                ok
+                                  ? next
+                                    ? 'User blocked!'
+                                    : 'User unblocked!'
+                                  : getLastCloudError() || 'Update failed. Please retry.'
+                              );
+                            } finally {
+                              setBusyMemberId(null);
+                            }
                           }}
-                          className="min-h-[32px] px-2.5 rounded-lg bg-red-500/20 text-red-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                          className="min-h-[32px] px-2.5 rounded-lg bg-red-500/20 text-red-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-60"
                         >
                           <Ban className="w-3 h-3" />
                           {s.blocked ? 'Unblock' : 'Block'}
@@ -2971,7 +3058,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             showToast(
               ok
                 ? 'Approved all pending members'
-                : 'Approve failed. Please retry.'
+                : getLastCloudError() || 'Approve failed. Please retry.'
             )
           );
         }}

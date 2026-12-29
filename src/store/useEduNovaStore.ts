@@ -297,7 +297,7 @@ export function useEduNovaStore() {
     []
   );
 
-  const syncFromCloud = useCallback(async (): Promise<EduNovaState> => {
+  const syncFromCloud = useCallback(async (options?: {preserveError?: boolean}): Promise<EduNovaState> => {
     let resp = await fetchCloudState();
     if (!resp.configured) {
       resp = await fetchCloudState();
@@ -309,7 +309,9 @@ export function useEduNovaStore() {
     }
 
     setSyncMode('cloud');
-    setSyncError(null);
+    if (!options?.preserveError) {
+      setSyncError(null);
+    }
     setLastSyncedAt(new Date().toISOString());
     if (typeof resp.activeMembers === 'number') {
       setCloudActiveMembers(resp.activeMembers);
@@ -584,6 +586,7 @@ export function useEduNovaStore() {
 
   const updateSubmission = useCallback(
     async (id: string, patch: Partial<PaymentSubmission>): Promise<boolean> => {
+      const prevSubs = stateRef.current.submissions;
       commitState((prev) => ({
         ...prev,
         submissions: prev.submissions.map((item) =>
@@ -592,8 +595,11 @@ export function useEduNovaStore() {
       }));
       const res = await postCloudAction({action: 'updateSubmission', id, patch});
       if (!res.configured || res.error) {
+        commitState((prev) => ({...prev, submissions: prevSubs}));
         setSyncError(res.error || 'Could not update member on server');
-        void syncFromCloud();
+        if (res.status === 404) {
+          void syncFromCloud({preserveError: true});
+        }
         return false;
       }
       setSyncError(null);
@@ -681,6 +687,7 @@ export function useEduNovaStore() {
         deviceLocked: true,
         blocked: false,
       };
+      const prevSubs = stateRef.current.submissions;
       commitState((prev) => ({
         ...prev,
         submissions: [entry, ...prev.submissions],
@@ -690,8 +697,8 @@ export function useEduNovaStore() {
         submission: entry,
       });
       if (!res.configured || res.error) {
+        commitState((prev) => ({...prev, submissions: prevSubs}));
         setSyncError(res.error || 'Could not approve member on server');
-        void syncFromCloud();
         return false;
       }
       setSyncError(null);
@@ -703,7 +710,7 @@ export function useEduNovaStore() {
       }
       return true;
     },
-    [applyLocalState, commitState, syncFromCloud, updateSubmission]
+    [applyLocalState, commitState, updateSubmission]
   );
 
   const resetSubmission = useCallback(() => {
@@ -725,11 +732,17 @@ export function useEduNovaStore() {
 
   const updateSubmissionStatus = useCallback(
     async (id: string, status: ApprovalStatus): Promise<boolean> => {
+      const prevSubs = stateRef.current.submissions;
       commitState((prev) => ({
         ...prev,
         submissions: prev.submissions.map((item) =>
           item.id === id
-            ? {...item, status, reviewedAt: new Date().toISOString()}
+            ? {
+                ...item,
+                status,
+                ...(status === 'approved' ? {blocked: false} : {}),
+                reviewedAt: new Date().toISOString(),
+              }
             : item
         ),
       }));
@@ -739,8 +752,11 @@ export function useEduNovaStore() {
         status,
       });
       if (!res.configured || res.error) {
+        commitState((prev) => ({...prev, submissions: prevSubs}));
         setSyncError(res.error || 'Could not update status on server');
-        void syncFromCloud();
+        if (res.status === 404) {
+          void syncFromCloud({preserveError: true});
+        }
         return false;
       }
       setSyncError(null);
@@ -824,6 +840,7 @@ export function useEduNovaStore() {
 
   const bulkSetCategoryBadge = useCallback(
     async (category: string, badgeText: string) => {
+      const prevApps = stateRef.current.apps;
       const {next} = commitState((prev) => ({
         ...prev,
         apps: prev.apps.map((a) =>
@@ -833,13 +850,20 @@ export function useEduNovaStore() {
         ),
       }));
       const res = await postCloudAction({action: 'resetApps', apps: next.apps});
-      if (res.configured && res.state) applyLocalState(mergeState(res.state), true);
+      if (!res.configured || res.error) {
+        commitState((prev) => ({...prev, apps: prevApps}));
+        setSyncError(res.error || 'Could not update badges on server');
+        return;
+      }
+      setSyncError(null);
+      if (res.state) applyLocalState(mergeState(res.state), true);
     },
     [applyLocalState, commitState]
   );
 
   const bulkSetAppsEnabled = useCallback(
     async (category: string, enabled: boolean) => {
+      const prevApps = stateRef.current.apps;
       const {next} = commitState((prev) => ({
         ...prev,
         apps: prev.apps.map((a) =>
@@ -849,13 +873,20 @@ export function useEduNovaStore() {
         ),
       }));
       const res = await postCloudAction({action: 'resetApps', apps: next.apps});
-      if (res.configured && res.state) applyLocalState(mergeState(res.state), true);
+      if (!res.configured || res.error) {
+        commitState((prev) => ({...prev, apps: prevApps}));
+        setSyncError(res.error || 'Could not update app visibility on server');
+        return;
+      }
+      setSyncError(null);
+      if (res.state) applyLocalState(mergeState(res.state), true);
     },
     [applyLocalState, commitState]
   );
 
   const deleteSubmission = useCallback(
     (id: string) => {
+      const prevSubs = stateRef.current.submissions;
       commitState((prev) => ({
         ...prev,
         submissions: prev.submissions.filter((item) => item.id !== id),
@@ -871,29 +902,36 @@ export function useEduNovaStore() {
         return prev;
       });
       void postCloudAction({action: 'deleteSubmission', id}).then((res) => {
-        if (res.configured && res.error) {
-          setSyncError(res.error);
-          void syncFromCloud();
+        if (!res.configured || res.error) {
+          commitState((prev) => ({...prev, submissions: prevSubs}));
+          setSyncError(res.error || 'Could not delete member on server');
           return;
         }
-        if (res.configured && res.state) {
-          setSyncError(null);
+        setSyncError(null);
+        if (res.state) {
           applyLocalState(mergeState(res.state), true);
         }
       });
     },
-    [applyLocalState, commitState, syncFromCloud]
+    [applyLocalState, commitState]
   );
 
   const updateSettings = useCallback(
     (patch: Partial<EduNovaSettings>) => {
+      const prevSettings = stateRef.current.settings;
       commitState((prev) => ({
         ...prev,
         settings: {...prev.settings, ...patch},
       }));
       void postCloudAction({action: 'updateSettings', settings: patch}).then(
         (res) => {
-          if (res.configured && res.state) {
+          if (!res.configured || res.error) {
+            commitState((prev) => ({...prev, settings: prevSettings}));
+            setSyncError(res.error || 'Could not save settings on server');
+            return;
+          }
+          setSyncError(null);
+          if (res.state) {
             applyLocalState(mergeState(res.state), true);
           }
         }
@@ -1046,13 +1084,16 @@ export function useEduNovaStore() {
       try {
         const parsed = JSON.parse(raw) as Partial<EduNovaState>;
         const merged = mergeState(parsed);
-        applyLocalState(merged, true);
         const res = await postCloudAction({action: 'replaceAll', state: merged});
-        if (res.configured && res.state) {
-          applyLocalState(mergeState(res.state), true);
+        if (!res.configured || res.error) {
+          setSyncError(res.error || 'Could not restore backup on server');
+          return false;
         }
+        setSyncError(null);
+        applyLocalState(res.state ? mergeState(res.state) : merged, true);
         return true;
       } catch {
+        setSyncError('Invalid backup JSON file');
         return false;
       }
     },
@@ -1063,11 +1104,11 @@ export function useEduNovaStore() {
     async (ids: string[], op: BulkSubmissionOp): Promise<boolean> => {
       if (ids.length === 0) return false;
       const res = await postCloudAction({action: 'bulkUpdateSubmissions', ids, op});
-      if (res.configured && res.error) {
-        setSyncError(res.error);
+      if (!res.configured || res.error) {
+        setSyncError(res.error || 'Could not update selected members');
         return false;
       }
-      if (res.configured && res.state) {
+      if (res.state) {
         setSyncError(null);
         applyLocalState(mergeState(res.state), true);
         return true;
@@ -1081,11 +1122,11 @@ export function useEduNovaStore() {
     async (ids: string[], op: BulkAppOp, value?: string): Promise<boolean> => {
       if (ids.length === 0) return false;
       const res = await postCloudAction({action: 'bulkUpdateApps', ids, op, value});
-      if (res.configured && res.error) {
-        setSyncError(res.error);
+      if (!res.configured || res.error) {
+        setSyncError(res.error || 'Could not update selected apps');
         return false;
       }
-      if (res.configured && res.state) {
+      if (res.state) {
         setSyncError(null);
         applyLocalState(mergeState(res.state), true);
         return true;

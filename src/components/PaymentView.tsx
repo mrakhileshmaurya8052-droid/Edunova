@@ -80,7 +80,7 @@ export const PaymentView: React.FC<PaymentViewProps> = ({
     setError('');
     setUploading(true);
     try {
-      const compressed = await readAndCompressImage(file, 840, 0.7);
+      const compressed = await readAndCompressImage(file, 720, 0.65);
       setScreenshot(compressed);
       setFileName(file.name);
     } catch {

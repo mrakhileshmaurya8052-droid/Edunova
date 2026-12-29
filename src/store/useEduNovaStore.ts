@@ -271,6 +271,7 @@ export function useEduNovaStore() {
   sessionRef.current = session;
   const mutationSeqRef = useRef(0);
   const syncReqSeqRef = useRef(0);
+  const resyncedPendingIdsRef = useRef<Set<string>>(new Set());
 
   const applyLocalState = useCallback((next: EduNovaState, broadcast = false) => {
     stateRef.current = next;
@@ -404,7 +405,20 @@ export function useEduNovaStore() {
                   : prev
               );
             } else if (prevOwner && prevOwner.id === activeSubId) {
-              // Preserve local owner record if server DB cold-started/missed lookup
+              // If a PENDING request is missing on the server (e.g. cold-start / container switch)
+              // and we still hold its screenshot in memory, silently re-submit it once so Admin sees it!
+              if (
+                prevOwner.status === 'pending' &&
+                prevOwner.screenshotDataUrl &&
+                prevOwner.screenshotDataUrl.startsWith('data:image/') &&
+                !resyncedPendingIdsRef.current.has(prevOwner.id)
+              ) {
+                resyncedPendingIdsRef.current.add(prevOwner.id);
+                void postCloudAction({
+                  action: 'submitPayment',
+                  submission: prevOwner,
+                });
+              }
               merged.submissions = [prevOwner];
             }
           } else if (prevOwner && prevOwner.id === activeSubId) {

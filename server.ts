@@ -16,12 +16,32 @@ interface LocalKvAdapter {
 function createLocalKvAdapter(): LocalKvAdapter {
   const memory = new Map<string, string>();
   let lastMtimeMs = 0;
+  let lastSize = -1;
+  let lastIno = -1;
+
+  const rememberStat = () => {
+    try {
+      const s = fs.statSync(DATA_FILE);
+      lastMtimeMs = s.mtimeMs;
+      lastSize = s.size;
+      lastIno = s.ino;
+    } catch {
+      // Ignore stat errors
+    }
+  };
 
   const loadFromDisk = (force = false) => {
     try {
       if (!fs.existsSync(DATA_FILE)) return;
       const stat = fs.statSync(DATA_FILE);
-      if (!force && stat.mtimeMs === lastMtimeMs) return;
+      if (
+        !force &&
+        stat.mtimeMs === lastMtimeMs &&
+        stat.size === lastSize &&
+        stat.ino === lastIno
+      ) {
+        return;
+      }
       const raw = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')) as Record<
         string,
         unknown
@@ -32,6 +52,8 @@ function createLocalKvAdapter(): LocalKvAdapter {
           if (typeof v === 'string') memory.set(k, v);
         }
         lastMtimeMs = stat.mtimeMs;
+        lastSize = stat.size;
+        lastIno = stat.ino;
       }
     } catch {
       // Keep current in-memory state if JSON file is transiently busy/corrupted
@@ -48,7 +70,7 @@ function createLocalKvAdapter(): LocalKvAdapter {
     try {
       fs.writeFileSync(tmpPath, serialized, 'utf8');
       fs.renameSync(tmpPath, DATA_FILE);
-      lastMtimeMs = fs.statSync(DATA_FILE).mtimeMs;
+      rememberStat();
     } catch {
       try {
         if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
@@ -57,7 +79,7 @@ function createLocalKvAdapter(): LocalKvAdapter {
       }
       try {
         fs.writeFileSync(DATA_FILE, serialized, 'utf8');
-        lastMtimeMs = fs.statSync(DATA_FILE).mtimeMs;
+        rememberStat();
       } catch {
         // Read-only filesystem fallback stays in memory
       }

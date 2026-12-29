@@ -136,11 +136,15 @@ const RETRYABLE_ACTIONS = new Set<CloudAction['action']>([
 export async function fetchCloudState(): Promise<CloudResponse> {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const resp = await fetch('/api/store', {
+      const resp = await fetch(`/api/store?_t=${Date.now()}`, {
         method: 'GET',
         cache: 'no-store',
         credentials: 'same-origin',
-        headers: buildHeaders(false),
+        headers: {
+          ...buildHeaders(false),
+          'Cache-Control': 'no-cache',
+          Pragma: 'no-cache',
+        },
       });
       const contentType = resp.headers.get('content-type') || '';
       if (!resp.ok) {
@@ -194,6 +198,7 @@ export async function postCloudAction(payload: CloudAction): Promise<CloudRespon
     try {
       const resp = await fetch('/api/store', {
         method: 'POST',
+        cache: 'no-store',
         credentials: 'same-origin',
         headers: buildHeaders(true),
         body: JSON.stringify(payload),

@@ -307,6 +307,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     };
   }, []);
 
+  // Keep Admin Panel instantly live: refresh immediately on tab open & every 4s while visible
+  useEffect(() => {
+    if (!authenticated) return;
+    if (tab === 'members' || tab === 'overview') {
+      void onRefresh();
+    }
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void onRefresh();
+      }
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [authenticated, tab, onRefresh]);
+
   // Hidden file input refs
   const qrInputRef = useRef<HTMLInputElement | null>(null);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
@@ -1277,13 +1291,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
                 {(
                   [
-                    ['all', 'All'],
-                    ['pending', 'Pending'],
-                    ['approved', 'Approved'],
-                    ['rejected', 'Rejected'],
-                    ['blocked', 'Blocked'],
-                    ['locked', 'Device Locked'],
-                    ['unlocked', 'Unlocked'],
+                    ['all', `All (${submissions.length})`],
+                    ['pending', `Pending (${stats.pending})`],
+                    ['approved', `Approved (${stats.approved})`],
+                    ['rejected', `Rejected (${submissions.filter((s) => s.status === 'rejected').length})`],
+                    ['blocked', `Blocked (${stats.blocked})`],
+                    ['locked', `Device Locked (${stats.locked})`],
+                    ['unlocked', `Unlocked (${submissions.filter((s) => !s.deviceId).length})`],
                   ] as Array<[MemberFilter, string]>
                 ).map(([k, lbl]) => (
                   <button

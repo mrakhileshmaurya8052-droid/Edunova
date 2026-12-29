@@ -614,6 +614,19 @@ function createBuiltInFallbackKv(): LocalKvAdapter {
   const memory = new Map<string, string>();
   let activeFile: string | null = null;
   let lastMtimeMs = 0;
+  let lastSize = -1;
+  let lastIno = -1;
+
+  const rememberStat = (filePath: string) => {
+    try {
+      const s = fs.statSync(filePath);
+      lastMtimeMs = s.mtimeMs;
+      lastSize = s.size;
+      lastIno = s.ino;
+    } catch {
+      // Ignore stat errors
+    }
+  };
 
   const loadFromDisk = (force = false) => {
     const candidates = activeFile
@@ -623,7 +636,13 @@ function createBuiltInFallbackKv(): LocalKvAdapter {
       try {
         if (!fs.existsSync(filePath)) continue;
         const stat = fs.statSync(filePath);
-        if (!force && filePath === activeFile && stat.mtimeMs === lastMtimeMs) {
+        if (
+          !force &&
+          filePath === activeFile &&
+          stat.mtimeMs === lastMtimeMs &&
+          stat.size === lastSize &&
+          stat.ino === lastIno
+        ) {
           return;
         }
         const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<
@@ -637,6 +656,8 @@ function createBuiltInFallbackKv(): LocalKvAdapter {
           }
           activeFile = filePath;
           lastMtimeMs = stat.mtimeMs;
+          lastSize = stat.size;
+          lastIno = stat.ino;
           return;
         }
       } catch {
@@ -660,11 +681,7 @@ function createBuiltInFallbackKv(): LocalKvAdapter {
         fs.writeFileSync(tmpPath, serialized, 'utf8');
         fs.renameSync(tmpPath, filePath);
         activeFile = filePath;
-        try {
-          lastMtimeMs = fs.statSync(filePath).mtimeMs;
-        } catch {
-          // Ignore stat errors
-        }
+        rememberStat(filePath);
         return;
       } catch {
         try {
@@ -675,11 +692,7 @@ function createBuiltInFallbackKv(): LocalKvAdapter {
         try {
           fs.writeFileSync(filePath, serialized, 'utf8');
           activeFile = filePath;
-          try {
-            lastMtimeMs = fs.statSync(filePath).mtimeMs;
-          } catch {
-            // Ignore stat errors
-          }
+          rememberStat(filePath);
           return;
         } catch {
           // Read-only filesystem path; try next fallback (e.g. os.tmpdir())
@@ -704,6 +717,18 @@ function createBuiltInFallbackKv(): LocalKvAdapter {
       persist();
     },
   };
+}
+
+// FIFO async lock so concurrent read-modify-write mutations (e.g. submitPayment + adminLogin)
+// never overwrite each other in the same server process.
+let stateLockTail: Promise<void> = Promise.resolve();
+function withStateLock<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = stateLockTail;
+  let release: () => void = () => {};
+  stateLockTail = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return prev.then(fn).finally(() => release());
 }
 
 function getOrCreateFallbackKv(): LocalKvAdapter {
@@ -930,39 +955,41 @@ export default async function handler(req: ReqLike, res: ResLike) {
       // Admin login issuing signed in-memory Bearer token
       if (body.action === 'adminLogin') {
         const entered = typeof body.passcode === 'string' ? body.passcode.trim() : '';
-        const existing = await redisGet(config, STATE_KEY);
-        const envPass = (process.env.ADMIN_PASSCODE || '').trim();
-        const storedPass =
-          typeof existing?.settings?.adminCode === 'string'
-            ? existing.settings.adminCode.trim()
-            : '';
-        const expected = envPass || storedPass || DEFAULT_ADMIN_PASSCODE;
+        await withStateLock(async () => {
+          const existing = await redisGet(config, STATE_KEY);
+          const envPass = (process.env.ADMIN_PASSCODE || '').trim();
+          const storedPass =
+            typeof existing?.settings?.adminCode === 'string'
+              ? existing.settings.adminCode.trim()
+              : '';
+          const expected = envPass || storedPass || DEFAULT_ADMIN_PASSCODE;
 
-        if (!expected || !timingSafeStringMatch(entered, expected)) {
-          res.status(401).json({configured: true, error: 'Invalid admin passcode'});
-          return;
-        }
-        const tokenSecret =
-          process.env.VERCEL === '1' && config.url === '__local__'
-            ? await getSigningSecret(config, true, expected)
-            : signingSecret;
-        const token = signAdminToken(tokenSecret);
-        const baseState = existing ?? createDefaultState();
-        const updated: StoredState = {
-          ...baseState,
-          settings: {
-            ...DEFAULT_FALLBACK_SETTINGS,
-            ...baseState.settings,
-            adminCode: storedPass || DEFAULT_ADMIN_PASSCODE,
-          },
-          auditLogs: appendAudit(baseState, {
-            action: 'Admin Login',
-            category: 'auth',
-            detail: 'Verified passcode session started',
-          }),
-        };
-        await redisSet(config, STATE_KEY, updated);
-        res.status(200).json({configured: true, token, state: updated});
+          if (!expected || !timingSafeStringMatch(entered, expected)) {
+            res.status(401).json({configured: true, error: 'Invalid admin passcode'});
+            return;
+          }
+          const tokenSecret =
+            process.env.VERCEL === '1' && config.url === '__local__'
+              ? await getSigningSecret(config, true, expected)
+              : signingSecret;
+          const token = signAdminToken(tokenSecret);
+          const baseState = existing ?? createDefaultState();
+          const updated: StoredState = {
+            ...baseState,
+            settings: {
+              ...DEFAULT_FALLBACK_SETTINGS,
+              ...baseState.settings,
+              adminCode: storedPass || DEFAULT_ADMIN_PASSCODE,
+            },
+            auditLogs: appendAudit(baseState, {
+              action: 'Admin Login',
+              category: 'auth',
+              detail: 'Verified passcode session started',
+            }),
+          };
+          await redisSet(config, STATE_KEY, updated);
+          res.status(200).json({configured: true, token, state: updated});
+        });
         return;
       }
 
@@ -972,24 +999,26 @@ export default async function handler(req: ReqLike, res: ResLike) {
           ? (body as {appId: string}).appId.trim()
           : '';
         if (appId) {
-          const existing = await redisGet(config, STATE_KEY);
-          if (existing && existing.apps.some((a) => a.id === appId)) {
-            const today = new Date().toISOString().slice(0, 10);
-            const prevStats = existing.appStats ?? {totals: {}, daily: {}};
-            const nextTotals = {...(prevStats.totals || {})};
-            nextTotals[appId] = (Number(nextTotals[appId]) || 0) + 1;
-            const nextDaily = {...(prevStats.daily || {})};
-            nextDaily[today] = (Number(nextDaily[today]) || 0) + 1;
-            const dayKeys = Object.keys(nextDaily).sort();
-            while (dayKeys.length > MAX_DAILY_STATS) {
-              const oldest = dayKeys.shift();
-              if (oldest) delete nextDaily[oldest];
+          await withStateLock(async () => {
+            const existing = await redisGet(config, STATE_KEY);
+            if (existing && existing.apps.some((a) => a.id === appId)) {
+              const today = new Date().toISOString().slice(0, 10);
+              const prevStats = existing.appStats ?? {totals: {}, daily: {}};
+              const nextTotals = {...(prevStats.totals || {})};
+              nextTotals[appId] = (Number(nextTotals[appId]) || 0) + 1;
+              const nextDaily = {...(prevStats.daily || {})};
+              nextDaily[today] = (Number(nextDaily[today]) || 0) + 1;
+              const dayKeys = Object.keys(nextDaily).sort();
+              while (dayKeys.length > MAX_DAILY_STATS) {
+                const oldest = dayKeys.shift();
+                if (oldest) delete nextDaily[oldest];
+              }
+              await redisSet(config, STATE_KEY, {
+                ...existing,
+                appStats: {totals: nextTotals, daily: nextDaily},
+              });
             }
-            await redisSet(config, STATE_KEY, {
-              ...existing,
-              appStats: {totals: nextTotals, daily: nextDaily},
-            });
-          }
+          });
         }
         res.status(200).json({configured: true, ok: true});
         return;
@@ -1052,162 +1081,170 @@ export default async function handler(req: ReqLike, res: ResLike) {
 
       // Public payment submission (always forces status='pending' and blocked=false for non-admin callers)
       if (body.action === 'submitPayment') {
-        const existing: StoredState =
-          (await redisGet(config, STATE_KEY)) ?? createDefaultState();
-        const sub = body.submission;
-        if (!sub || typeof sub.id !== 'string' || !sub.id.trim()) {
-          res.status(400).json({configured: true, error: 'Invalid submission'});
-          return;
-        }
-        const safeId = sub.id.trim().slice(0, 80);
-        const phoneDigits = normalizePhone(sub.phone);
-        if (phoneDigits.length !== 10) {
-          res.status(400).json({configured: true, error: 'Valid 10-digit mobile number required'});
-          return;
-        }
-        const deviceId = typeof sub.deviceId === 'string' ? sub.deviceId.trim() : '';
-        const prior = existing.submissions.find(
-          (s) => normalizePhone(s.phone) === phoneDigits
-        );
-        // Prevent hijacking another device's locked approved account
-        if (
-          !isAdmin &&
-          prior &&
-          prior.status === 'approved' &&
-          prior.deviceLocked !== false &&
-          existing.settings?.deviceLockEnabled !== false &&
-          prior.deviceId &&
-          prior.deviceId !== deviceId
-        ) {
-          res.status(403).json({
+        await withStateLock(async () => {
+          const existing: StoredState =
+            (await redisGet(config, STATE_KEY)) ?? createDefaultState();
+          const sub = body.submission;
+          if (!sub || typeof sub.id !== 'string' || !sub.id.trim()) {
+            res.status(400).json({configured: true, error: 'Invalid submission'});
+            return;
+          }
+          const safeId = sub.id.trim().slice(0, 80);
+          const phoneDigits = normalizePhone(sub.phone);
+          if (phoneDigits.length !== 10) {
+            res.status(400).json({configured: true, error: 'Valid 10-digit mobile number required'});
+            return;
+          }
+          const deviceId = typeof sub.deviceId === 'string' ? sub.deviceId.trim() : '';
+          const prior = existing.submissions.find(
+            (s) => normalizePhone(s.phone) === phoneDigits
+          );
+          // Prevent hijacking another device's locked approved account
+          if (
+            !isAdmin &&
+            prior &&
+            prior.status === 'approved' &&
+            prior.deviceLocked !== false &&
+            existing.settings?.deviceLockEnabled !== false &&
+            prior.deviceId &&
+            prior.deviceId !== deviceId
+          ) {
+            res.status(403).json({
+              configured: true,
+              error: 'This mobile number is already locked to another device.',
+            });
+            return;
+          }
+
+          const rawShot = typeof sub.screenshotDataUrl === 'string' ? sub.screenshotDataUrl : '';
+          if (rawShot && (!rawShot.startsWith('data:image/') || rawShot.length > 2_500_000)) {
+            res.status(400).json({
+              configured: true,
+              error: 'Invalid or oversized payment screenshot. Please upload a smaller JPG/PNG.',
+            });
+            return;
+          }
+          if (!isAdmin && !rawShot) {
+            res.status(400).json({
+              configured: true,
+              error: 'Payment screenshot is required.',
+            });
+            return;
+          }
+
+          const nowIso = new Date().toISOString();
+          const resolvedStatus =
+            isAdmin &&
+            (sub.status === 'approved' || sub.status === 'rejected' || sub.status === 'pending')
+              ? sub.status
+              : 'pending';
+          const safeName = String(sub.name ?? '').trim().slice(0, 80) || 'Student';
+
+          const effectiveShot =
+            rawShot ||
+            (isAdmin && typeof prior?.screenshotDataUrl === 'string'
+              ? prior.screenshotDataUrl
+              : '');
+          const effectiveDeviceId =
+            deviceId ||
+            (isAdmin && typeof prior?.deviceId === 'string' ? prior.deviceId : '');
+          const effectiveDeviceLabel =
+            String(sub.deviceLabel ?? '').trim() ||
+            (isAdmin && typeof prior?.deviceLabel === 'string'
+              ? prior.deviceLabel
+              : '');
+
+          const safeSub: Record<string, unknown> = {
+            id: safeId,
+            name: safeName,
+            phone: phoneDigits,
+            telegramUsername: String(sub.telegramUsername ?? '').trim().slice(0, 60),
+            screenshotDataUrl: effectiveShot,
+            status: resolvedStatus,
+            submittedAt:
+              isAdmin && typeof prior?.submittedAt === 'string' && prior.submittedAt
+                ? prior.submittedAt
+                : nowIso,
+            ...(isAdmin && resolvedStatus === 'approved'
+              ? {
+                  reviewedAt:
+                    typeof sub.reviewedAt === 'string' && sub.reviewedAt
+                      ? sub.reviewedAt
+                      : nowIso,
+                }
+              : {}),
+            deviceId: effectiveDeviceId.slice(0, 64),
+            deviceLabel: effectiveDeviceLabel.slice(0, 80),
+            deviceLocked: true,
+            blocked: false,
+          };
+          const nextDeleted = Array.isArray(existing.deletedSubmissionIds)
+            ? existing.deletedSubmissionIds.filter((x) => x !== safeId)
+            : [];
+          const next: StoredState = {
+            ...existing,
+            submissions: [
+              safeSub,
+              ...existing.submissions.filter(
+                (s) => normalizePhone(s.phone) !== phoneDigits && s.id !== safeId
+              ),
+            ].slice(0, 300),
+            deletedSubmissionIds: nextDeleted,
+            auditLogs: appendAudit(existing, {
+              action:
+                isAdmin && resolvedStatus === 'approved'
+                  ? 'Admin Quick Approve'
+                  : 'Payment Request',
+              category: 'members',
+              target: `${safeName} (${phoneDigits})`,
+              detail:
+                isAdmin && resolvedStatus === 'approved'
+                  ? 'Pre-approved directly by admin'
+                  : 'New payment screenshot submitted',
+            }),
+          };
+          await redisSet(config, STATE_KEY, next);
+          const activeMembers = await getActiveMembersCount(config, next).catch(() => 0);
+          res.status(200).json({
             configured: true,
-            error: 'This mobile number is already locked to another device.',
+            isAdmin,
+            state: isAdmin ? next : sanitizeStateForPublic(next),
+            submission: sanitizeSubmissionForOwner(safeSub),
+            activeMembers,
           });
-          return;
-        }
-
-        const rawShot = typeof sub.screenshotDataUrl === 'string' ? sub.screenshotDataUrl : '';
-        if (rawShot && (!rawShot.startsWith('data:image/') || rawShot.length > 2_500_000)) {
-          res.status(400).json({
-            configured: true,
-            error: 'Invalid or oversized payment screenshot. Please upload a smaller JPG/PNG.',
-          });
-          return;
-        }
-        if (!isAdmin && !rawShot) {
-          res.status(400).json({
-            configured: true,
-            error: 'Payment screenshot is required.',
-          });
-          return;
-        }
-
-        const nowIso = new Date().toISOString();
-        const resolvedStatus =
-          isAdmin &&
-          (sub.status === 'approved' || sub.status === 'rejected' || sub.status === 'pending')
-            ? sub.status
-            : 'pending';
-        const safeName = String(sub.name ?? '').trim().slice(0, 80) || 'Student';
-
-        const effectiveShot =
-          rawShot ||
-          (isAdmin && typeof prior?.screenshotDataUrl === 'string'
-            ? prior.screenshotDataUrl
-            : '');
-        const effectiveDeviceId =
-          deviceId ||
-          (isAdmin && typeof prior?.deviceId === 'string' ? prior.deviceId : '');
-        const effectiveDeviceLabel =
-          String(sub.deviceLabel ?? '').trim() ||
-          (isAdmin && typeof prior?.deviceLabel === 'string'
-            ? prior.deviceLabel
-            : '');
-
-        const safeSub: Record<string, unknown> = {
-          id: safeId,
-          name: safeName,
-          phone: phoneDigits,
-          telegramUsername: String(sub.telegramUsername ?? '').trim().slice(0, 60),
-          screenshotDataUrl: effectiveShot,
-          status: resolvedStatus,
-          submittedAt:
-            isAdmin && typeof prior?.submittedAt === 'string' && prior.submittedAt
-              ? prior.submittedAt
-              : nowIso,
-          ...(isAdmin && resolvedStatus === 'approved'
-            ? {
-                reviewedAt:
-                  typeof sub.reviewedAt === 'string' && sub.reviewedAt
-                    ? sub.reviewedAt
-                    : nowIso,
-              }
-            : {}),
-          deviceId: effectiveDeviceId.slice(0, 64),
-          deviceLabel: effectiveDeviceLabel.slice(0, 80),
-          deviceLocked: true,
-          blocked: false,
-        };
-        const next: StoredState = {
-          ...existing,
-          submissions: [
-            safeSub,
-            ...existing.submissions.filter(
-              (s) => normalizePhone(s.phone) !== phoneDigits && s.id !== safeId
-            ),
-          ].slice(0, 300),
-          auditLogs: appendAudit(existing, {
-            action:
-              isAdmin && resolvedStatus === 'approved'
-                ? 'Admin Quick Approve'
-                : 'Payment Request',
-            category: 'members',
-            target: `${safeName} (${phoneDigits})`,
-            detail:
-              isAdmin && resolvedStatus === 'approved'
-                ? 'Pre-approved directly by admin'
-                : 'New payment screenshot submitted',
-          }),
-        };
-        await redisSet(config, STATE_KEY, next);
-        const activeMembers = await getActiveMembersCount(config, next).catch(() => 0);
-        res.status(200).json({
-          configured: true,
-          isAdmin,
-          state: isAdmin ? next : sanitizeStateForPublic(next),
-          submission: sanitizeSubmissionForOwner(safeSub),
-          activeMembers,
         });
         return;
       }
 
       // First-time device binding for an approved UNBOUND submission
       if (body.action === 'bindDevice') {
-        const existing = await redisGet(config, STATE_KEY);
-        if (!existing || !body.id || !body.deviceId) {
-          res.status(400).json({configured: true, error: 'Invalid bind request'});
-          return;
-        }
-        const safeDev = String(body.deviceId).trim().slice(0, 64);
-        const target = existing.submissions.find((s) => s.id === body.id);
-        if (!target || target.status !== 'approved' || target.blocked) {
-          res.status(403).json({configured: true, error: 'Not authorized'});
-          return;
-        }
-        if (target.deviceId && target.deviceId !== safeDev && !isAdmin) {
-          res.status(403).json({configured: true, error: 'Device already locked'});
-          return;
-        }
-        const next: StoredState = {
-          ...existing,
-          submissions: existing.submissions.map((s) =>
-            s.id === body.id
-              ? {...s, deviceId: safeDev, deviceLocked: true}
-              : s
-          ),
-        };
-        await redisSet(config, STATE_KEY, next);
-        res.status(200).json({configured: true, ok: true});
+        await withStateLock(async () => {
+          const existing = await redisGet(config, STATE_KEY);
+          if (!existing || !body.id || !body.deviceId) {
+            res.status(400).json({configured: true, error: 'Invalid bind request'});
+            return;
+          }
+          const safeDev = String(body.deviceId).trim().slice(0, 64);
+          const target = existing.submissions.find((s) => s.id === body.id);
+          if (!target || target.status !== 'approved' || target.blocked) {
+            res.status(403).json({configured: true, error: 'Not authorized'});
+            return;
+          }
+          if (target.deviceId && target.deviceId !== safeDev && !isAdmin) {
+            res.status(403).json({configured: true, error: 'Device already locked'});
+            return;
+          }
+          const next: StoredState = {
+            ...existing,
+            submissions: existing.submissions.map((s) =>
+              s.id === body.id
+                ? {...s, deviceId: safeDev, deviceLocked: true}
+                : s
+            ),
+          };
+          await redisSet(config, STATE_KEY, next);
+          res.status(200).json({configured: true, ok: true});
+        });
         return;
       }
 
@@ -1217,9 +1254,10 @@ export default async function handler(req: ReqLike, res: ResLike) {
         return;
       }
 
-      const existing: StoredState =
-        (await redisGet(config, STATE_KEY)) ?? createDefaultState();
-      let next: StoredState = existing;
+      await withStateLock(async () => {
+        const existing: StoredState =
+          (await redisGet(config, STATE_KEY)) ?? createDefaultState();
+        let next: StoredState = existing;
 
       switch (body.action) {
         case 'updateSubmissionStatus': {
@@ -1671,12 +1709,13 @@ export default async function handler(req: ReqLike, res: ResLike) {
         }
       }
 
-      await redisSet(config, STATE_KEY, next);
-      invalidateViewCache();
-      const activeMembers = await getActiveMembersCount(config, next).catch(() =>
-        next.submissions.filter((s) => s.status === 'approved' && !s.blocked).length
-      );
-      res.status(200).json({configured: true, state: next, activeMembers});
+        await redisSet(config, STATE_KEY, next);
+        invalidateViewCache();
+        const activeMembers = await getActiveMembersCount(config, next).catch(() =>
+          next.submissions.filter((s) => s.status === 'approved' && !s.blocked).length
+        );
+        res.status(200).json({configured: true, state: next, activeMembers});
+      });
       return;
     }
 

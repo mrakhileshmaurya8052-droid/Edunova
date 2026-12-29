@@ -22,7 +22,7 @@ async function clearStaleCachesAndSW(): Promise<void> {
   }
 }
 
-const APP_CACHE_VERSION = 'ksl_v13_approval_lock';
+const APP_CACHE_VERSION = 'ksl_v14_live_requests';
 
 if (import.meta.env.PROD) {
   // Flush any older cached bundle (such as earlier overlay builds) once per browser

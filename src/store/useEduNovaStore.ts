@@ -23,6 +23,24 @@ import {
 } from '../utils/cloudSync';
 import {deleteCookie, getCookie, setCookie} from '../utils/cookies';
 import {getDeviceProfile} from '../utils/deviceLock';
+import {onAuthStateChanged, User} from 'firebase/auth';
+import {
+  ADMIN_EMAIL,
+  auth,
+  testFirestoreConnection,
+} from '../lib/firebase';
+import {
+  adminDeleteSubmission,
+  adminUpdateSubmission,
+  adminUpsertApprovedSubmission,
+  bindDeviceInFirestore,
+  getStatusMirrorByPhone,
+  savePortalSettingsToFirestore,
+  submitPaymentToFirestore,
+  subscribeAdminSubmissions,
+  subscribePortalSettings,
+  subscribeStatusMirror,
+} from '../lib/firestoreStore';
 import {normalizePhoneDigits} from '../utils/image';
 
 const LEGACY_STATE_KEY = 'ksl_portal_state_v3';
@@ -265,6 +283,8 @@ export function useEduNovaStore() {
   const [syncError, setSyncError] = useState<string | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [cloudActiveMembers, setCloudActiveMembers] = useState<number | null>(null);
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [firebaseAuthReady, setFirebaseAuthReady] = useState(false);
   const stateRef = useRef(state);
   stateRef.current = state;
   const sessionRef = useRef(session);
@@ -272,6 +292,14 @@ export function useEduNovaStore() {
   const mutationSeqRef = useRef(0);
   const syncReqSeqRef = useRef(0);
   const resyncedPendingIdsRef = useRef<Set<string>>(new Set());
+  const isFirestoreAdmin = Boolean(
+    firebaseUser?.emailVerified &&
+      firebaseUser.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase()
+  );
+  const isFirestoreAdminRef = useRef(isFirestoreAdmin);
+  isFirestoreAdminRef.current = isFirestoreAdmin;
+  const firestoreSubsRef = useRef<PaymentSubmission[]>([]);
+  const firestoreHasLoadedRef = useRef(false);
 
   const applyLocalState = useCallback((next: EduNovaState, broadcast = false) => {
     stateRef.current = next;
@@ -344,85 +372,34 @@ export function useEduNovaStore() {
 
     if (resp.state) {
       const merged = mergeState(resp.state);
-      if (!resp.isAdmin) {
-        // If Admin thinks they are logged in but the server rejected the token on GET,
+      // When Firebase Firestore Admin listener is active, Firestore is the single
+      // permanent source of truth — NEVER let /api/store overwrite submissions!
+      if (isFirestoreAdminRef.current && firestoreHasLoadedRef.current) {
+        merged.submissions = firestoreSubsRef.current;
+      } else if (!resp.isAdmin) {
+        // If Admin thinks they are logged in via passcode but server rejected the token,
         // NEVER wipe the visible admin members list — trigger clean re-login instead!
-        if (hasAdminBearerToken()) {
+        if (hasAdminBearerToken() && !isFirestoreAdminRef.current) {
           clearAdminBearerToken();
           if (typeof window !== 'undefined') {
             window.dispatchEvent(
               new CustomEvent('ksl-admin-auth-expired', {
                 detail:
-                  'Admin session expire ho gaya. Kripya dubara passcode enter karein.',
+                  'Admin session expire ho gaya. Kripya dubara sign in karein.',
               })
             );
           }
           return stateRef.current;
         }
 
+        // Preserve student's own Firestore-backed record (synced live by onSnapshot below)
         const activeSubId =
           sessionRef.current.submissionId || loadSession().submissionId;
         if (activeSubId) {
           const prevOwner =
             stateRef.current.submissions.find((s) => s.id === activeSubId) ??
             loadMySubmission();
-          const statusRes = await postCloudAction({
-            action: 'checkStatus',
-            id: activeSubId,
-            phone: prevOwner?.phone
-              ? normalizePhoneDigits(prevOwner.phone)
-              : undefined,
-          });
-          // Re-check race guard after second async call
-          if (reqId < syncReqSeqRef.current || startMutSeq !== mutationSeqRef.current) {
-            return stateRef.current;
-          }
-          if (statusRes.configured && !statusRes.error) {
-            if (statusRes.submission) {
-              const liveOwner: PaymentSubmission = {
-                ...statusRes.submission,
-                screenshotDataUrl:
-                  statusRes.submission.screenshotDataUrl ||
-                  (prevOwner?.id === statusRes.submission.id
-                    ? prevOwner.screenshotDataUrl
-                    : ''),
-              };
-              saveMySubmission(statusRes.submission);
-              merged.submissions = [liveOwner];
-              if (statusRes.submission.id !== activeSubId) {
-                commitSession((prev) => ({
-                  ...prev,
-                  submissionId: statusRes.submission!.id,
-                }));
-              }
-            } else if (statusRes.deleted === true) {
-              // ONLY wipe local approval if the server EXPLICITLY confirms admin deletion
-              saveMySubmission(null);
-              merged.submissions = [];
-              commitSession((prev) =>
-                prev.submissionId === activeSubId
-                  ? {...prev, submissionId: null}
-                  : prev
-              );
-            } else if (prevOwner && prevOwner.id === activeSubId) {
-              // If a PENDING request is missing on the server (e.g. cold-start / container switch)
-              // and we still hold its screenshot in memory, silently re-submit it once so Admin sees it!
-              if (
-                prevOwner.status === 'pending' &&
-                prevOwner.screenshotDataUrl &&
-                prevOwner.screenshotDataUrl.startsWith('data:image/') &&
-                !resyncedPendingIdsRef.current.has(prevOwner.id)
-              ) {
-                resyncedPendingIdsRef.current.add(prevOwner.id);
-                void postCloudAction({
-                  action: 'submitPayment',
-                  submission: prevOwner,
-                });
-              }
-              merged.submissions = [prevOwner];
-            }
-          } else if (prevOwner && prevOwner.id === activeSubId) {
-            // Preserve owner record on transient status lookup failure
+          if (prevOwner && prevOwner.id === activeSubId) {
             merged.submissions = [prevOwner];
           }
         }
@@ -451,7 +428,115 @@ export function useEduNovaStore() {
     return stateRef.current;
   }, [applyLocalState, commitSession]);
 
-  // Real-time cloud sync & active member presence heartbeat
+  // Firebase Auth readiness & connection check
+  useEffect(() => {
+    void testFirestoreConnection();
+    const unsub = onAuthStateChanged(auth, (u) => {
+      setFirebaseUser(u);
+      setFirebaseAuthReady(true);
+    });
+    return unsub;
+  }, []);
+
+  // Real-time public portal settings from Firestore
+  useEffect(() => {
+    const unsub = subscribePortalSettings((partial) => {
+      setState((prev) => {
+        const next: EduNovaState = {
+          ...prev,
+          settings: {...prev.settings, ...partial},
+        };
+        stateRef.current = next;
+        return next;
+      });
+      setSyncMode('cloud');
+      setLastSyncedAt(new Date().toISOString());
+    });
+    return unsub;
+  }, []);
+
+  // Real-time Admin submissions listener directly from Firestore (single source of truth!)
+  useEffect(() => {
+    if (!firebaseAuthReady || !isFirestoreAdmin) return;
+    const unsub = subscribeAdminSubmissions(
+      (list) => {
+        firestoreHasLoadedRef.current = true;
+        firestoreSubsRef.current = list;
+        mutationSeqRef.current += 1;
+        setState((prev) => {
+          const next = {...prev, submissions: list};
+          stateRef.current = next;
+          return next;
+        });
+        setSyncMode('cloud');
+        setSyncError(null);
+        setLastSyncedAt(new Date().toISOString());
+      },
+      (err) => {
+        console.error('Admin Firestore listener error:', err);
+        setSyncError('Firestore permissions error. Please sign in with admin Google account.');
+      }
+    );
+    return () => {
+      firestoreHasLoadedRef.current = false;
+      unsub();
+    };
+  }, [firebaseAuthReady, isFirestoreAdmin]);
+
+  // Real-time zero-PII student status mirror listener (instant approval unlock!)
+  const activeSubIdForMirror = session.submissionId;
+  useEffect(() => {
+    if (isFirestoreAdmin || !activeSubIdForMirror) return;
+    const unsub = subscribeStatusMirror(activeSubIdForMirror, (exists, mirror) => {
+      if (!exists) {
+        // Explicit delete from Firestore removes local record
+        saveMySubmission(null);
+        setState((prev) => {
+          const next = {
+            ...prev,
+            submissions: prev.submissions.filter((s) => s.id !== activeSubIdForMirror),
+          };
+          stateRef.current = next;
+          return next;
+        });
+        commitSession((prev) =>
+          prev.submissionId === activeSubIdForMirror
+            ? {...prev, submissionId: null}
+            : prev
+        );
+        return;
+      }
+      if (!mirror) return;
+      setState((prev) => {
+        const existing =
+          prev.submissions.find((s) => s.id === activeSubIdForMirror) ??
+          loadMySubmission();
+        const updated: PaymentSubmission = {
+          id: activeSubIdForMirror,
+          name: existing?.name || 'VIP Member',
+          phone: existing?.phone || '',
+          telegramUsername: existing?.telegramUsername || '',
+          screenshotDataUrl: existing?.screenshotDataUrl || '',
+          submittedAt: existing?.submittedAt || new Date().toISOString(),
+          deviceLabel: existing?.deviceLabel || '',
+          status: mirror.status,
+          blocked: mirror.blocked,
+          deviceId: mirror.deviceId,
+          deviceLocked: mirror.deviceLocked,
+          expiresAt: mirror.expiresAt,
+        };
+        saveMySubmission(updated);
+        const next = {...prev, submissions: [updated]};
+        stateRef.current = next;
+        return next;
+      });
+      setSyncMode('cloud');
+      setLastSyncedAt(new Date().toISOString());
+    });
+    return unsub;
+  }, [activeSubIdForMirror, isFirestoreAdmin, commitSession]);
+
+  // Real-time cloud sync & active member presence heartbeat (for hidden app catalog & live count)
   useEffect(() => {
     const sendHeartbeat = async () => {
       const device = getDeviceProfile();
@@ -470,13 +555,13 @@ export function useEduNovaStore() {
       if (document.visibilityState === 'visible') {
         void syncFromCloud();
       }
-    }, 10000);
+    }, 15000);
 
     const hbInterval = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
         void sendHeartbeat();
       }
-    }, 25000);
+    }, 30000);
 
     return () => {
       window.clearInterval(syncInterval);
@@ -522,26 +607,56 @@ export function useEduNovaStore() {
   const checkStatusByPhone = useCallback(
     async (phone: string): Promise<PaymentSubmission | null> => {
       const digits = normalizePhoneDigits(phone);
-      const res = await postCloudAction({action: 'checkStatus', phone: digits});
-      if (res.configured) {
-        setSyncMode('cloud');
-        if (res.submission) {
+      if (digits.length !== 10) return null;
+      try {
+        const mirror = await getStatusMirrorByPhone(digits);
+        if (mirror && mirror.submissionId) {
+          const prev =
+            stateRef.current.submissions.find((s) => s.id === mirror.submissionId) ??
+            loadMySubmission();
+          const reconstructed: PaymentSubmission = {
+            id: mirror.submissionId,
+            name:
+              prev && normalizePhoneDigits(prev.phone) === digits
+                ? prev.name
+                : 'VIP Member',
+            phone: digits,
+            telegramUsername:
+              prev && normalizePhoneDigits(prev.phone) === digits
+                ? prev.telegramUsername || ''
+                : '',
+            screenshotDataUrl:
+              prev && normalizePhoneDigits(prev.phone) === digits
+                ? prev.screenshotDataUrl || ''
+                : '',
+            submittedAt:
+              prev && normalizePhoneDigits(prev.phone) === digits
+                ? prev.submittedAt
+                : new Date().toISOString(),
+            status: mirror.status,
+            blocked: mirror.blocked,
+            deviceId: mirror.deviceId,
+            deviceLocked: mirror.deviceLocked,
+            expiresAt: mirror.expiresAt,
+          };
+          setSyncMode('cloud');
           mutationSeqRef.current += 1;
-          saveMySubmission(res.submission);
-          commitState((prev) => ({
-            ...prev,
+          saveMySubmission(reconstructed);
+          commitState((prevState) => ({
+            ...prevState,
             submissions: [
-              res.submission!,
-              ...prev.submissions.filter(
+              reconstructed,
+              ...prevState.submissions.filter(
                 (s) =>
                   normalizePhoneDigits(s.phone) !== digits &&
-                  s.id !== res.submission!.id
+                  s.id !== reconstructed.id
               ),
             ],
           }));
-          return res.submission;
+          return reconstructed;
         }
-        return null;
+      } catch (err) {
+        console.warn('Firestore phone status check:', err);
       }
       return null;
     },
@@ -600,75 +715,64 @@ export function useEduNovaStore() {
       };
 
       mutationSeqRef.current += 1;
-      const cloudRes = await postCloudAction({
-        action: 'submitPayment',
-        submission: entry,
-      });
+      const fsRes = await submitPaymentToFirestore(entry);
       mutationSeqRef.current += 1;
 
-      if (!cloudRes.configured) {
+      if (!fsRes.ok || !fsRes.entry) {
         return {
           ok: false,
           error:
-            cloudRes.error ||
-            'Server se connect nahi ho paya. Kripya Retry karein.',
+            fsRes.error ||
+            'Request save nahi ho paya. Kripya dubara try karein.',
         };
       }
 
       setSyncMode('cloud');
-      if (typeof cloudRes.activeMembers === 'number') {
-        setCloudActiveMembers(cloudRes.activeMembers);
-      }
-      if (cloudRes.error) {
-        return {
-          ok: false,
-          error: cloudRes.error,
-        };
-      }
-
-      const ownerBase = cloudRes.submission ?? entry;
-      const savedSub: PaymentSubmission = {
-        ...ownerBase,
-        screenshotDataUrl: entry.screenshotDataUrl,
-      };
-      saveMySubmission(ownerBase);
-
-      if (cloudRes.state) {
-        const merged = mergeState(cloudRes.state);
-        if (!cloudRes.isAdmin) {
-          // Public response returns submissions: [] for privacy — keep the student's own record!
-          merged.submissions = [savedSub];
-        }
-        applyLocalState(merged, true);
-      } else {
-        commitState((prev) => ({
-          ...prev,
-          submissions: [
-            savedSub,
-            ...prev.submissions.filter(
-              (s) =>
-                normalizePhoneDigits(s.phone) !== targetDigits &&
-                s.id !== savedSub.id
-            ),
-          ],
-        }));
-      }
+      const savedSub = fsRes.entry;
+      saveMySubmission(savedSub);
+      commitState((prev) => ({
+        ...prev,
+        submissions: [
+          savedSub,
+          ...prev.submissions.filter(
+            (s) =>
+              normalizePhoneDigits(s.phone) !== targetDigits &&
+              s.id !== savedSub.id
+          ),
+        ],
+      }));
       commitSession(() => ({accessUnlocked: true, submissionId: savedSub.id}));
       return {ok: true, entry: savedSub};
     },
-    [applyLocalState, commitSession, commitState]
+    [commitSession, commitState]
   );
 
   const updateSubmission = useCallback(
     async (id: string, patch: Partial<PaymentSubmission>): Promise<boolean> => {
       mutationSeqRef.current += 1;
       const prevSubs = stateRef.current.submissions;
+      const targetSub = prevSubs.find((item) => item.id === id);
       commitState((prev) => ({
         ...prev,
         submissions: prev.submissions.map((item) =>
           item.id === id ? {...item, ...patch} : item
         ),
       }));
+
+      if (isFirestoreAdminRef.current && targetSub) {
+        try {
+          await adminUpdateSubmission(targetSub, patch);
+          mutationSeqRef.current += 1;
+          setSyncError(null);
+          return true;
+        } catch {
+          mutationSeqRef.current += 1;
+          commitState((prev) => ({...prev, submissions: prevSubs}));
+          setSyncError('Could not update member in Firestore');
+          return false;
+        }
+      }
+
       const res = await postCloudAction({action: 'updateSubmission', id, patch});
       mutationSeqRef.current += 1;
       if (!res.configured || res.error) {
@@ -695,6 +799,7 @@ export function useEduNovaStore() {
     (id: string) => {
       mutationSeqRef.current += 1;
       const device = getDeviceProfile();
+      const target = stateRef.current.submissions.find((item) => item.id === id);
       commitState((prev) => ({
         ...prev,
         submissions: prev.submissions.map((item) => {
@@ -711,13 +816,11 @@ export function useEduNovaStore() {
           return updated;
         }),
       }));
-      void postCloudAction({
-        action: 'bindDevice',
-        id,
-        deviceId: device.deviceId,
-      }).finally(() => {
-        mutationSeqRef.current += 1;
-      });
+      void bindDeviceInFirestore(id, target?.phone || '', device.deviceId).finally(
+        () => {
+          mutationSeqRef.current += 1;
+        }
+      );
     },
     [commitState]
   );
@@ -773,6 +876,19 @@ export function useEduNovaStore() {
         ...prev,
         submissions: [entry, ...prev.submissions],
       }));
+      if (isFirestoreAdminRef.current) {
+        try {
+          await adminUpsertApprovedSubmission(entry);
+          mutationSeqRef.current += 1;
+          setSyncError(null);
+          return true;
+        } catch {
+          mutationSeqRef.current += 1;
+          commitState((prev) => ({...prev, submissions: prevSubs}));
+          setSyncError('Could not save approved member to Firestore');
+          return false;
+        }
+      }
       const res = await postCloudAction({
         action: 'submitPayment',
         submission: entry,
@@ -816,19 +932,31 @@ export function useEduNovaStore() {
     async (id: string, status: ApprovalStatus): Promise<boolean> => {
       mutationSeqRef.current += 1;
       const prevSubs = stateRef.current.submissions;
+      const targetSub = prevSubs.find((item) => item.id === id);
+      const patch: Partial<PaymentSubmission> = {
+        status,
+        ...(status === 'approved' ? {blocked: false} : {}),
+        reviewedAt: new Date().toISOString(),
+      };
       commitState((prev) => ({
         ...prev,
         submissions: prev.submissions.map((item) =>
-          item.id === id
-            ? {
-                ...item,
-                status,
-                ...(status === 'approved' ? {blocked: false} : {}),
-                reviewedAt: new Date().toISOString(),
-              }
-            : item
+          item.id === id ? {...item, ...patch} : item
         ),
       }));
+      if (isFirestoreAdminRef.current && targetSub) {
+        try {
+          await adminUpdateSubmission(targetSub, patch);
+          mutationSeqRef.current += 1;
+          setSyncError(null);
+          return true;
+        } catch {
+          mutationSeqRef.current += 1;
+          commitState((prev) => ({...prev, submissions: prevSubs}));
+          setSyncError('Could not update member status in Firestore');
+          return false;
+        }
+      }
       const res = await postCloudAction({
         action: 'updateSubmissionStatus',
         id,
@@ -867,10 +995,32 @@ export function useEduNovaStore() {
   );
 
   const bulkApprovePending = useCallback(async (): Promise<boolean> => {
-    const ids = stateRef.current.submissions
-      .filter((item) => item.status === 'pending' && !item.blocked)
-      .map((item) => item.id);
-    if (ids.length === 0) return true;
+    const targets = stateRef.current.submissions.filter(
+      (item) => item.status === 'pending' && !item.blocked
+    );
+    if (targets.length === 0) return true;
+    if (isFirestoreAdminRef.current) {
+      mutationSeqRef.current += 1;
+      try {
+        await Promise.all(
+          targets.map((sub) =>
+            adminUpdateSubmission(sub, {
+              status: 'approved',
+              blocked: false,
+              reviewedAt: new Date().toISOString(),
+            })
+          )
+        );
+        mutationSeqRef.current += 1;
+        setSyncError(null);
+        return true;
+      } catch {
+        mutationSeqRef.current += 1;
+        setSyncError('Could not approve pending requests in Firestore');
+        return false;
+      }
+    }
+    const ids = targets.map((item) => item.id);
     mutationSeqRef.current += 1;
     const res = await postCloudAction({
       action: 'bulkUpdateSubmissions',
@@ -889,8 +1039,30 @@ export function useEduNovaStore() {
   }, [applyLocalState]);
 
   const bulkUnlockAllDevices = useCallback(async (): Promise<boolean> => {
-    const ids = stateRef.current.submissions.map((item) => item.id);
-    if (ids.length === 0) return true;
+    const targets = stateRef.current.submissions;
+    if (targets.length === 0) return true;
+    if (isFirestoreAdminRef.current) {
+      mutationSeqRef.current += 1;
+      try {
+        await Promise.all(
+          targets.map((sub) =>
+            adminUpdateSubmission(sub, {
+              deviceId: '',
+              deviceLabel: 'Unlocked — binds on next login',
+              deviceLocked: true,
+            })
+          )
+        );
+        mutationSeqRef.current += 1;
+        setSyncError(null);
+        return true;
+      } catch {
+        mutationSeqRef.current += 1;
+        setSyncError('Could not unlock devices in Firestore');
+        return false;
+      }
+    }
+    const ids = targets.map((item) => item.id);
     mutationSeqRef.current += 1;
     const res = await postCloudAction({
       action: 'bulkUpdateSubmissions',
@@ -908,10 +1080,24 @@ export function useEduNovaStore() {
   }, [applyLocalState]);
 
   const bulkUnblockAll = useCallback(async (): Promise<boolean> => {
-    const ids = stateRef.current.submissions
-      .filter((item) => item.blocked)
-      .map((item) => item.id);
-    if (ids.length === 0) return true;
+    const targets = stateRef.current.submissions.filter((item) => item.blocked);
+    if (targets.length === 0) return true;
+    if (isFirestoreAdminRef.current) {
+      mutationSeqRef.current += 1;
+      try {
+        await Promise.all(
+          targets.map((sub) => adminUpdateSubmission(sub, {blocked: false}))
+        );
+        mutationSeqRef.current += 1;
+        setSyncError(null);
+        return true;
+      } catch {
+        mutationSeqRef.current += 1;
+        setSyncError('Could not unblock members in Firestore');
+        return false;
+      }
+    }
+    const ids = targets.map((item) => item.id);
     mutationSeqRef.current += 1;
     const res = await postCloudAction({
       action: 'bulkUpdateSubmissions',
@@ -978,6 +1164,7 @@ export function useEduNovaStore() {
     (id: string) => {
       mutationSeqRef.current += 1;
       const prevSubs = stateRef.current.submissions;
+      const targetSub = prevSubs.find((item) => item.id === id);
       commitState((prev) => ({
         ...prev,
         submissions: prev.submissions.filter((item) => item.id !== id),
@@ -993,6 +1180,19 @@ export function useEduNovaStore() {
         }
         return prev;
       });
+      if (isFirestoreAdminRef.current && targetSub) {
+        void adminDeleteSubmission(targetSub)
+          .then(() => {
+            mutationSeqRef.current += 1;
+            setSyncError(null);
+          })
+          .catch(() => {
+            mutationSeqRef.current += 1;
+            commitState((prev) => ({...prev, submissions: prevSubs}));
+            setSyncError('Could not delete member in Firestore');
+          });
+        return;
+      }
       void postCloudAction({action: 'deleteSubmission', id}).then((res) => {
         mutationSeqRef.current += 1;
         if (!res.configured || res.error) {
@@ -1012,20 +1212,35 @@ export function useEduNovaStore() {
   const updateSettings = useCallback(
     (patch: Partial<EduNovaSettings>) => {
       const prevSettings = stateRef.current.settings;
+      const nextSettings = {...prevSettings, ...patch};
       commitState((prev) => ({
         ...prev,
-        settings: {...prev.settings, ...patch},
+        settings: nextSettings,
       }));
+      if (isFirestoreAdminRef.current) {
+        void savePortalSettingsToFirestore(nextSettings).catch((err) => {
+          console.warn('Firestore settings save failed:', err);
+        });
+      }
+      if (!hasAdminBearerToken() && isFirestoreAdminRef.current) {
+        return;
+      }
       void postCloudAction({action: 'updateSettings', settings: patch}).then(
         (res) => {
           if (!res.configured || res.error) {
-            commitState((prev) => ({...prev, settings: prevSettings}));
-            setSyncError(res.error || 'Could not save settings on server');
+            if (!isFirestoreAdminRef.current) {
+              commitState((prev) => ({...prev, settings: prevSettings}));
+              setSyncError(res.error || 'Could not save settings on server');
+            }
             return;
           }
           setSyncError(null);
           if (res.state) {
-            applyLocalState(mergeState(res.state), true);
+            const merged = mergeState(res.state);
+            if (isFirestoreAdminRef.current && firestoreHasLoadedRef.current) {
+              merged.submissions = firestoreSubsRef.current;
+            }
+            applyLocalState(merged, true);
           }
         }
       );
@@ -1196,6 +1411,61 @@ export function useEduNovaStore() {
   const bulkUpdateSubmissions = useCallback(
     async (ids: string[], op: BulkSubmissionOp): Promise<boolean> => {
       if (ids.length === 0) return false;
+      if (isFirestoreAdminRef.current) {
+        mutationSeqRef.current += 1;
+        const targets = stateRef.current.submissions.filter((s) =>
+          ids.includes(s.id)
+        );
+        const nowIso = new Date().toISOString();
+        try {
+          await Promise.all(
+            targets.map((sub) => {
+              if (op === 'delete') return adminDeleteSubmission(sub);
+              switch (op) {
+                case 'approve':
+                  return adminUpdateSubmission(sub, {
+                    status: 'approved',
+                    blocked: false,
+                    reviewedAt: nowIso,
+                  });
+                case 'reject':
+                  return adminUpdateSubmission(sub, {
+                    status: 'rejected',
+                    reviewedAt: nowIso,
+                  });
+                case 'block':
+                  return adminUpdateSubmission(sub, {blocked: true});
+                case 'unblock':
+                  return adminUpdateSubmission(sub, {blocked: false});
+                case 'unlockDevice':
+                  return adminUpdateSubmission(sub, {
+                    deviceId: '',
+                    deviceLabel: '',
+                    deviceLocked: false,
+                  });
+                case 'extend30d': {
+                  const cur = sub.expiresAt ? Date.parse(sub.expiresAt) : 0;
+                  const base = cur > Date.now() ? cur : Date.now();
+                  return adminUpdateSubmission(sub, {
+                    expiresAt: new Date(base + 30 * 86400000).toISOString(),
+                  });
+                }
+                case 'clearExpiry':
+                  return adminUpdateSubmission(sub, {expiresAt: ''});
+                default:
+                  return Promise.resolve(true);
+              }
+            })
+          );
+          mutationSeqRef.current += 1;
+          setSyncError(null);
+          return true;
+        } catch {
+          mutationSeqRef.current += 1;
+          setSyncError('Could not update selected members in Firestore');
+          return false;
+        }
+      }
       mutationSeqRef.current += 1;
       const res = await postCloudAction({action: 'bulkUpdateSubmissions', ids, op});
       mutationSeqRef.current += 1;
@@ -1316,6 +1586,9 @@ export function useEduNovaStore() {
     applyAdminLoginState,
     getFreshSubmissions,
     checkStatusByPhone,
+    firebaseUser,
+    firebaseAuthReady,
+    isFirestoreAdmin,
     exportBackupJson,
     importBackupJson,
   };

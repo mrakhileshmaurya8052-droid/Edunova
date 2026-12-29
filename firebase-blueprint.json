@@ -1,0 +1,233 @@
+{
+  "entities": {
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Trusted administrator registry entry.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin"],
+          "maxLength": 16
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["email", "role", "createdAt"]
+    },
+    "PortalSettings": {
+      "title": "PortalSettings",
+      "description": "Public portal branding, payment QR, Telegram links, gate toggles, maintenance state, and broadcast notice (no admin passcode or secrets).",
+      "type": "object",
+      "properties": {
+        "appName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "entryTitle": { "type": "string", "maxLength": 120 },
+        "entrySubtitle": { "type": "string", "maxLength": 200 },
+        "popupText": { "type": "string", "maxLength": 400 },
+        "limitedOfferText": { "type": "string", "maxLength": 80 },
+        "referRewardText": { "type": "string", "maxLength": 120 },
+        "referNote": { "type": "string", "maxLength": 400 },
+        "showPopupCheckmark": { "type": "boolean" },
+        "gateEnabled": { "type": "boolean" },
+        "deviceLockEnabled": { "type": "boolean" },
+        "blockSocialLinks": { "type": "boolean" },
+        "securityShieldEnabled": { "type": "boolean" },
+        "watermarkEnabled": { "type": "boolean" },
+        "accessCode": { "type": "string", "maxLength": 40 },
+        "paymentAmount": { "type": "string", "maxLength": 20 },
+        "upiId": { "type": "string", "maxLength": 120 },
+        "upiPayeeName": { "type": "string", "maxLength": 120 },
+        "paymentQrDataUrl": { "type": "string", "maxLength": 350000 },
+        "storeLogoDataUrl": { "type": "string", "maxLength": 200000 },
+        "heroBannerDataUrl": { "type": "string", "maxLength": 300000 },
+        "entryBannerDataUrl": { "type": "string", "maxLength": 300000 },
+        "telegramText": { "type": "string", "maxLength": 300 },
+        "telegramLink": { "type": "string", "maxLength": 300 },
+        "telegramSupportLink": { "type": "string", "maxLength": 300 },
+        "showTelegramStrip": { "type": "boolean" },
+        "webDownloadUrl": { "type": "string", "maxLength": 400 },
+        "ownerName": { "type": "string", "maxLength": 120 },
+        "ownerNote": { "type": "string", "maxLength": 400 },
+        "footerText": { "type": "string", "maxLength": 200 },
+        "maintenanceMode": { "type": "boolean" },
+        "maintenanceTitle": { "type": "string", "maxLength": 120 },
+        "maintenanceMessage": { "type": "string", "maxLength": 500 },
+        "maintenanceEta": { "type": "string", "maxLength": 80 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["appName", "gateEnabled", "deviceLockEnabled", "updatedAt"]
+    },
+    "PaymentSubmission": {
+      "title": "PaymentSubmission",
+      "description": "Student payment request and VIP approval record (PII protected — admin-only read/update/delete).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "phone": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{10}$"
+        },
+        "phoneHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "telegramUsername": { "type": "string", "maxLength": 60 },
+        "screenshotDataUrl": { "type": "string", "maxLength": 450000 },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"],
+          "maxLength": 16
+        },
+        "submittedAt": { "type": "string", "maxLength": 40 },
+        "reviewedAt": { "type": "string", "maxLength": 40 },
+        "deviceId": { "type": "string", "maxLength": 64 },
+        "deviceLabel": { "type": "string", "maxLength": 80 },
+        "deviceLocked": { "type": "boolean" },
+        "blocked": { "type": "boolean" },
+        "adminNote": { "type": "string", "maxLength": 300 },
+        "expiresAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "name",
+        "phone",
+        "phoneHash",
+        "screenshotDataUrl",
+        "status",
+        "submittedAt",
+        "deviceId",
+        "deviceLabel",
+        "deviceLocked",
+        "blocked",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SubmissionStatus": {
+      "title": "SubmissionStatus",
+      "description": "Zero-PII status mirror keyed by random submission ID so students can receive real-time approval updates without exposing any personal data.",
+      "type": "object",
+      "properties": {
+        "submissionId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"],
+          "maxLength": 16
+        },
+        "blocked": { "type": "boolean" },
+        "deviceId": { "type": "string", "maxLength": 64 },
+        "deviceLocked": { "type": "boolean" },
+        "expiresAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "submissionId",
+        "status",
+        "blocked",
+        "deviceId",
+        "deviceLocked",
+        "updatedAt"
+      ]
+    },
+    "PhoneStatus": {
+      "title": "PhoneStatus",
+      "description": "Zero-PII lookup keyed by SHA-256 hash of 10-digit mobile number for returning status checks without exposing phone numbers or listing members.",
+      "type": "object",
+      "properties": {
+        "submissionId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"],
+          "maxLength": 16
+        },
+        "blocked": { "type": "boolean" },
+        "deviceId": { "type": "string", "maxLength": 64 },
+        "deviceLocked": { "type": "boolean" },
+        "expiresAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "submissionId",
+        "status",
+        "blocked",
+        "deviceId",
+        "deviceLocked",
+        "updatedAt"
+      ]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Admin-only audit log event.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 3, "maxLength": 80 },
+        "action": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "category": {
+          "type": "string",
+          "enum": ["auth", "members", "apps", "settings", "broadcast", "backup"],
+          "maxLength": 20
+        },
+        "target": { "type": "string", "maxLength": 160 },
+        "detail": { "type": "string", "maxLength": 300 },
+        "at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "action", "category", "at", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Admin account registry (read-only for verified admin)."
+    },
+    "/portal/{docId}": {
+      "schema": { "$ref": "#/entities/PortalSettings" },
+      "description": "Public portal configuration (singleton docId: public)."
+    },
+    "/submissions/{submissionId}": {
+      "schema": { "$ref": "#/entities/PaymentSubmission" },
+      "description": "Protected student payment requests and VIP approvals."
+    },
+    "/submissionStatus/{submissionId}": {
+      "schema": { "$ref": "#/entities/SubmissionStatus" },
+      "description": "Zero-PII real-time approval status mirror for owner ID lookup."
+    },
+    "/phoneStatus/{phoneHash}": {
+      "schema": { "$ref": "#/entities/PhoneStatus" },
+      "description": "Zero-PII SHA-256 phone lookup mirror for status check modal."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Admin-only security and approval audit trail."
+    }
+  }
+}

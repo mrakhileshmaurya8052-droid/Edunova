@@ -1,0 +1,293 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Global Security Primitives ----
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 3 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidPhoneHash(h) {
+      return h is string && h.size() == 64 && h.matches('^[a-f0-9]{64}$');
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'mrakhileshmaurya8052@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidPortalSettings(data) {
+      return data.keys().hasAll(['appName', 'gateEnabled', 'deviceLockEnabled', 'updatedAt'])
+        && data.keys().hasOnly([
+          'appName', 'entryTitle', 'entrySubtitle', 'popupText', 'limitedOfferText',
+          'referRewardText', 'referNote', 'showPopupCheckmark', 'gateEnabled',
+          'deviceLockEnabled', 'blockSocialLinks', 'securityShieldEnabled',
+          'watermarkEnabled', 'accessCode', 'paymentAmount', 'upiId', 'upiPayeeName',
+          'paymentQrDataUrl', 'storeLogoDataUrl', 'heroBannerDataUrl', 'entryBannerDataUrl',
+          'heroSlides', 'telegramText', 'telegramLink', 'telegramSupportLink',
+          'showTelegramStrip', 'webDownloadUrl', 'ownerName', 'ownerNote', 'footerText',
+          'maintenanceMode', 'maintenanceTitle', 'maintenanceMessage', 'maintenanceEta',
+          'broadcast', 'updatedAt'
+        ])
+        && data.appName is string && data.appName.size() >= 1 && data.appName.size() <= 100
+        && data.gateEnabled is bool
+        && data.deviceLockEnabled is bool
+        && (!('adminCode' in data))
+        && (!('entryTitle' in data) || (data.entryTitle is string && data.entryTitle.size() <= 120))
+        && (!('entrySubtitle' in data) || (data.entrySubtitle is string && data.entrySubtitle.size() <= 200))
+        && (!('popupText' in data) || (data.popupText is string && data.popupText.size() <= 400))
+        && (!('limitedOfferText' in data) || (data.limitedOfferText is string && data.limitedOfferText.size() <= 80))
+        && (!('referRewardText' in data) || (data.referRewardText is string && data.referRewardText.size() <= 120))
+        && (!('referNote' in data) || (data.referNote is string && data.referNote.size() <= 400))
+        && (!('showPopupCheckmark' in data) || data.showPopupCheckmark is bool)
+        && (!('blockSocialLinks' in data) || data.blockSocialLinks is bool)
+        && (!('securityShieldEnabled' in data) || data.securityShieldEnabled is bool)
+        && (!('watermarkEnabled' in data) || data.watermarkEnabled is bool)
+        && (!('showTelegramStrip' in data) || data.showTelegramStrip is bool)
+        && (!('paymentAmount' in data) || (data.paymentAmount is string && data.paymentAmount.size() <= 20))
+        && (!('upiId' in data) || (data.upiId is string && data.upiId.size() <= 120))
+        && (!('upiPayeeName' in data) || (data.upiPayeeName is string && data.upiPayeeName.size() <= 120))
+        && (!('accessCode' in data) || (data.accessCode is string && data.accessCode.size() <= 40))
+        && (!('paymentQrDataUrl' in data) || (data.paymentQrDataUrl is string && data.paymentQrDataUrl.size() <= 350000))
+        && (!('storeLogoDataUrl' in data) || (data.storeLogoDataUrl is string && data.storeLogoDataUrl.size() <= 200000))
+        && (!('heroBannerDataUrl' in data) || (data.heroBannerDataUrl is string && data.heroBannerDataUrl.size() <= 300000))
+        && (!('entryBannerDataUrl' in data) || (data.entryBannerDataUrl is string && data.entryBannerDataUrl.size() <= 300000))
+        && (!('telegramText' in data) || (data.telegramText is string && data.telegramText.size() <= 300))
+        && (!('telegramLink' in data) || (data.telegramLink is string && data.telegramLink.size() <= 300))
+        && (!('telegramSupportLink' in data) || (data.telegramSupportLink is string && data.telegramSupportLink.size() <= 300))
+        && (!('webDownloadUrl' in data) || (data.webDownloadUrl is string && data.webDownloadUrl.size() <= 400))
+        && (!('ownerName' in data) || (data.ownerName is string && data.ownerName.size() <= 120))
+        && (!('ownerNote' in data) || (data.ownerNote is string && data.ownerNote.size() <= 400))
+        && (!('footerText' in data) || (data.footerText is string && data.footerText.size() <= 200))
+        && (!('maintenanceMode' in data) || data.maintenanceMode is bool)
+        && (!('maintenanceTitle' in data) || (data.maintenanceTitle is string && data.maintenanceTitle.size() <= 120))
+        && (!('maintenanceMessage' in data) || (data.maintenanceMessage is string && data.maintenanceMessage.size() <= 500))
+        && (!('maintenanceEta' in data) || (data.maintenanceEta is string && data.maintenanceEta.size() <= 80))
+        && (!('heroSlides' in data) || (data.heroSlides is list && data.heroSlides.size() <= 10))
+        && (!('broadcast' in data) || data.broadcast is map)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSubmission(data) {
+      return data.keys().hasAll([
+          'id', 'name', 'phone', 'phoneHash', 'screenshotDataUrl',
+          'status', 'submittedAt', 'deviceId', 'deviceLabel',
+          'deviceLocked', 'blocked', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'name', 'phone', 'phoneHash', 'telegramUsername',
+          'screenshotDataUrl', 'status', 'submittedAt', 'reviewedAt',
+          'deviceId', 'deviceLabel', 'deviceLocked', 'blocked',
+          'adminNote', 'expiresAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.phone is string && data.phone.matches('^[0-9]{10}$')
+        && isValidPhoneHash(data.phoneHash)
+        && (!('telegramUsername' in data) || (data.telegramUsername is string && data.telegramUsername.size() <= 60))
+        && data.screenshotDataUrl is string && data.screenshotDataUrl.size() <= 450000
+        && data.status in ['pending', 'approved', 'rejected']
+        && data.submittedAt is string && data.submittedAt.size() <= 40
+        && (!('reviewedAt' in data) || (data.reviewedAt is string && data.reviewedAt.size() <= 40))
+        && data.deviceId is string && data.deviceId.size() <= 64
+        && data.deviceLabel is string && data.deviceLabel.size() <= 80
+        && data.deviceLocked is bool
+        && data.blocked is bool
+        && (!('adminNote' in data) || (data.adminNote is string && data.adminNote.size() <= 300))
+        && (!('expiresAt' in data) || (data.expiresAt is string && data.expiresAt.size() <= 40))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStatusMirror(data) {
+      return data.keys().hasAll([
+          'submissionId', 'status', 'blocked', 'deviceId', 'deviceLocked', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'submissionId', 'status', 'blocked', 'deviceId', 'deviceLocked', 'expiresAt', 'updatedAt'
+        ])
+        && isValidId(data.submissionId)
+        && data.status in ['pending', 'approved', 'rejected']
+        && data.blocked is bool
+        && data.deviceId is string && data.deviceId.size() <= 64
+        && data.deviceLocked is bool
+        && (!('expiresAt' in data) || (data.expiresAt is string && data.expiresAt.size() <= 40))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['id', 'action', 'category', 'at', 'createdAt'])
+        && data.keys().hasOnly(['id', 'action', 'category', 'target', 'detail', 'at', 'createdAt'])
+        && isValidId(data.id)
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 120
+        && data.category in ['auth', 'members', 'apps', 'settings', 'broadcast', 'backup']
+        && (!('target' in data) || (data.target is string && data.target.size() <= 160))
+        && (!('detail' in data) || (data.detail is string && data.detail.size() <= 300))
+        && data.at is string && data.at.size() <= 40
+        && data.createdAt is timestamp;
+    }
+
+    // ---- Collections ----
+
+    // Admin registry (never writable from clients)
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && isSignedIn() && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+      allow write: if false;
+    }
+
+    // Public portal configuration (no adminCode or hidden links)
+    match /portal/{docId} {
+      allow get: if isValidId(docId) && docId == 'public';
+      allow list: if false;
+      allow create: if isValidId(docId) && docId == 'public' && isValidPortalSettings(incoming()) && incoming().updatedAt == request.time && isAdmin();
+      allow update: if isValidId(docId) && docId == 'public' && isValidPortalSettings(incoming()) && incoming().updatedAt == request.time && isAdmin();
+      allow delete: if false;
+    }
+
+    // Student payment submissions (PII isolated strictly to admin after create)
+    match /submissions/{submissionId} {
+      allow get: if isValidId(submissionId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(submissionId)
+        && isValidSubmission(incoming())
+        && incoming().id == submissionId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() || (
+            incoming().status == 'pending'
+            && incoming().blocked == false
+            && incoming().deviceLocked == true
+            && incoming().screenshotDataUrl.matches('^data:image/.*')
+            && !('reviewedAt' in incoming())
+            && !('adminNote' in incoming())
+            && !('expiresAt' in incoming())
+          )
+        );
+      allow update: if isValidSubmission(incoming())
+        && isValidId(submissionId)
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'blocked', 'deviceId', 'deviceLabel', 'deviceLocked',
+            'adminNote', 'expiresAt', 'reviewedAt', 'updatedAt', 'name',
+            'phone', 'phoneHash', 'telegramUsername', 'screenshotDataUrl'
+          ])
+        );
+      allow delete: if isValidId(submissionId) && isAdmin();
+    }
+
+    // Zero-PII approval status mirror keyed by random submissionId
+    match /submissionStatus/{submissionId} {
+      allow get: if isValidId(submissionId);
+      allow list: if isAdmin();
+      allow create: if isValidId(submissionId)
+        && isValidStatusMirror(incoming())
+        && incoming().submissionId == submissionId
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/submissions/$(submissionId))
+        && (
+          isAdmin() || (
+            incoming().status == 'pending'
+            && incoming().blocked == false
+            && incoming().deviceLocked == true
+          )
+        );
+      allow update: if isValidStatusMirror(incoming())
+        && isValidId(submissionId)
+        && incoming().submissionId == existing().submissionId
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'blocked', 'deviceId', 'deviceLocked', 'expiresAt', 'updatedAt'
+          ]))
+          || (
+            existing().status == 'approved'
+            && existing().blocked == false
+            && existing().deviceId == ''
+            && incoming().deviceId.size() >= 4
+            && incoming().diff(existing()).affectedKeys().hasOnly(['deviceId', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(submissionId) && isAdmin();
+    }
+
+    // Zero-PII lookup keyed by SHA-256 hash of 10-digit mobile number
+    match /phoneStatus/{phoneHash} {
+      allow get: if isValidPhoneHash(phoneHash);
+      allow list: if isAdmin();
+      allow create: if isValidPhoneHash(phoneHash)
+        && isValidStatusMirror(incoming())
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId))
+        && (
+          isAdmin() || (
+            incoming().status == 'pending'
+            && incoming().blocked == false
+            && incoming().deviceLocked == true
+          )
+        );
+      allow update: if isValidStatusMirror(incoming())
+        && isValidPhoneHash(phoneHash)
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'submissionId', 'status', 'blocked', 'deviceId', 'deviceLocked', 'expiresAt', 'updatedAt'
+          ]))
+          || (
+            existing().status != 'approved'
+            && existing().blocked == false
+            && incoming().status == 'pending'
+            && incoming().blocked == false
+            && incoming().deviceLocked == true
+            && existsAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId))
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'submissionId', 'status', 'blocked', 'deviceId', 'deviceLocked', 'updatedAt'
+            ])
+          )
+          || (
+            existing().status == 'approved'
+            && existing().blocked == false
+            && existing().deviceId == ''
+            && incoming().deviceId.size() >= 4
+            && incoming().diff(existing()).affectedKeys().hasOnly(['deviceId', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidPhoneHash(phoneHash) && isAdmin();
+    }
+
+    // Admin audit trail
+    match /auditLogs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(logId) && isValidAuditLog(incoming()) && incoming().createdAt == request.time && isAdmin();
+      allow update: if false;
+      allow delete: if isValidId(logId) && isAdmin();
+    }
+  }
+}
